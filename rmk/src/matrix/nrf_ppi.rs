@@ -45,6 +45,12 @@ const EGU_UNKNOWN_KEY: usize = 1;
 const FIRST_ABSENCE: u32 = 2;
 /// Counter value after `DEBOUNCE_THRESHOLD` cycles without a sense edge.
 const CONFIRMED_ABSENCE: u32 = DEBOUNCE_THRESHOLD as u32 + 1;
+const _: () = core::assert!(
+    CONFIRMED_ABSENCE > FIRST_ABSENCE,
+    "the PPI matrix needs a debounce time of at least 2 ms"
+);
+/// RTC tasks take effect up to ~46 µs late. Waiting this long after STOP keeps a restart from racing it.
+const RTC_TASK_DELAY: Duration = Duration::from_micros(62);
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 static WOKEN: AtomicBool = AtomicBool::new(false);
@@ -148,6 +154,7 @@ pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize
     streaks: [[u16; ROW]; COL],
     /// Key index where the current polling pass continues.
     poll_resume: usize,
+    rtc_stopped_at: Instant,
 }
 
 impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFSET: usize>
@@ -202,6 +209,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             polling: false,
             streaks: [[0; ROW]; COL],
             poll_resume: 0,
+            rtc_stopped_at: Instant::MIN,
         }
     }
 
@@ -239,32 +247,25 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 }
                 // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
                 None if pressed => reset_counter(timer),
-                Some(_) if pressed && timer.events_compare(1).read() != 0 => {
+                None => {}
+                Some(mut deadline) if pressed => {
+                    // A missed edge is a bounce, which restarts the debounce, unless a key on an
+                    // unwatched drive pin, which stays HIGH, holds the sense pin high and hides the edge.
+                    let masked =
+                        (0..COL).any(|col| raw[col][watch.row] && !self.watches.iter().flatten().any(|w| w.col == col));
+                    if timer.events_compare(1).read() != 0 && !masked {
+                        deadline = now + debounce_time();
+                    }
                     reset_counter(timer);
-                    // An unwatched key on the same sense pin hides the edge. Otherwise the key bounced,
-                    // which restarts its debounce.
-                    let masked = (0..COL).any(|col| {
-                        raw[col][watch.row]
-                            && !self
-                                .watches
-                                .iter()
-                                .flatten()
-                                .any(|w| (w.row, w.col) == (watch.row, col))
-                    });
-                    if !masked {
-                        watch.press_deadline = Some(now + debounce_time());
-                        self.watches[slot] = Some(watch);
+                    let confirmed = now >= deadline;
+                    watch.press_deadline = (!confirmed).then_some(deadline);
+                    self.watches[slot] = Some(watch);
+                    if confirmed {
+                        return Some(self.report(watch.row, watch.col, true));
                     }
                 }
-                Some(deadline) if pressed && now >= deadline => {
-                    reset_counter(timer);
-                    watch.press_deadline = None;
-                    self.watches[slot] = Some(watch);
-                    return Some(self.report(watch.row, watch.col, true));
-                }
                 // One released sample restarts the press debounce, as in `DefaultDebouncer`.
-                Some(_) if !pressed => self.watches[slot] = None,
-                _ => {}
+                Some(_) => self.watches[slot] = None,
             }
         }
 
@@ -318,6 +319,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Wire RTC2, GPIOTE and PPI for the watched keys and start the scan.
     fn start_hardware(&mut self, raw: &[[bool; ROW]; COL]) {
+        while Instant::now() < self.rtc_stopped_at + RTC_TASK_DELAY {}
         let watched = || {
             self.watches
                 .iter()
@@ -374,6 +376,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         let mut next_channel = 0;
         let mut wire = |event: u32, task: u32, fork: u32, group: Option<usize>| {
             let ch = next_channel;
+            assert!(ch < PPI_CHANNELS, "PPI matrix wiring would take MPSL's channels");
             next_channel += 1;
             ppi.ch(ch).eep().write_value(event);
             ppi.ch(ch).tep().write_value(task);
@@ -434,7 +437,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 wire(addr(gpiote.events_in(drive.len() + i)), task, 0, Some(g));
             }
         }
-        assert!(next_channel <= PPI_CHANNELS);
 
         // A key that reads pressed wakes on its first absence: a bounce, the start of a release, or another
         // key masking its sense pin. A held key also wakes on its confirmed release.
@@ -458,9 +460,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Stop the scan and give all pins back to GPIO. Counters keep their values.
     fn stop_hardware(&mut self) {
-        // RTC tasks take effect up to ~46 µs late. Clearing now lets the clear land before the restart.
         pac::RTC2.tasks_stop().write_value(1);
         pac::RTC2.tasks_clear().write_value(1);
+        self.rtc_stopped_at = Instant::now();
         let ppi = pac::PPI;
         ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
         for g in 0..MAX_WATCHED {

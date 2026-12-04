@@ -73,7 +73,7 @@ A key is watched while it reads pressed or is reported pressed.
 
 On every wake the CPU does this:
 1. Stop the hardware and give the pins back to GPIO. Counters keep their values.
-2. Scan raw levels in software, with a 1 µs settle time after each drive pin.
+2. Scan raw levels in software, with a 1 µs settle time before each drive pin.
 3. Act on each watched key:
 
 | State | Condition | Action |
@@ -81,8 +81,8 @@ On every wake the CPU does this:
 | Held | `CC[0]` event | Report release, stop watching |
 | Held | Reads pressed | Reset counter (a present sample) |
 | Pending | Reads released | Stop watching. A new press restarts debounce |
-| Pending | Reads pressed, `CC[1]` event | Reset counter. Restart the deadline unless an unwatched key on the same sense pin explains the missing edge |
-| Pending | Reads pressed, deadline passed | Report press, reset counter, switch to held |
+| Pending | Reads pressed | Reset counter. On a `CC[1]` event, restart the deadline unless a key on an unwatched (HIGH) drive pin explains the missing edge |
+| Pending | Reads pressed, deadline passed | Report press, switch to held |
 
 4. Start watching any newly down keys.
 5. If more than 4 keys are down, or the wiring needs more than 17 channels, poll every 1 ms with software streak counters instead.
@@ -101,4 +101,6 @@ A typical keystroke costs four wakes: PORT, press deadline, release start (first
 - **H1 is still unmeasured for this chain.** Scope the drive pins with 2 and 3 watched drives.
 - **Three distinct keys use polling.** Three keys on distinct drive and sense pins exceed the PPI budget, so the matrix falls back to software polling.
 - **Late detection while a key is releasing.** A new key that masks a releasing held key is found at its first edge if that edge lands in the held key's window. Otherwise it is found at the confirmed release, up to `debounce_time` late.
-- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix clears on stop and again on start, and relies on the RTC running the tasks in order.
+- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix busy-waits until 62 µs after STOP before it restarts.
+- **Early sample after each wake.** Each rewire starts with an immediate pulse on the first drive pin. A key releasing on that pin gets one extra sample per wake, which shortens its release debounce by up to one cycle per wake.
+- **Minimum debounce time.** `debounce_time` must be at least 2 ms.
