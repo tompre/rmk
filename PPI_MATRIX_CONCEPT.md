@@ -1,108 +1,104 @@
 # nRF52840 PPI matrix — proof-of-concept design
 
+Implementation: `rmk/src/matrix/nrf_ppi.rs`. `rmk-macro` builds it for every nRF col2row `async_matrix` keyboard.
+
 ## Goal
 
-While keys are pressed, the current matrix wakes the CPU every 1 ms to scan. Each wake starts HFCLK and draws 1–2 mA on average. Prototype measurements (RTC2-based build, USB unplugged) show that a PPI-driven scan draws about 60 µA instead.
+While keys are held, the current matrix wakes the CPU every 1 ms to scan. Each wake starts HFCLK and draws 1–2 mA on average. A prototype PPI scan (RTC2-based, USB unplugged) measured about 60 µA.
 
-This design keeps the CPU asleep while keys are held. It wakes only to discover new keys and to report debounced transitions.
+With this matrix the CPU stays asleep while keys are held. It wakes only to find new keys and to report debounced transitions.
 
-Scope: nRF52840, col2row with diodes, `async_matrix`. Other chips, `row2col`, and keyboards that already use the reserved peripherals below are out of scope.
+Scope: nRF52840, col2row with diodes, `async_matrix`, BLE through nrf-sdc. Other chips and `row2col` aren't supported.
 
 ## Debounce semantics
 
-RMK's `DefaultDebouncer` reports a change once the new level has held for `debounce_time` ms. One sample at the old level resets it. The hardware implements this as a consecutive-sample counter with one sample per 1 ms cycle:
+RMK's `DefaultDebouncer` reports a change once the new level has lasted `debounce_time` ms. A single sample at the old level resets it. The hardware runs the same rule with one sample per ~1 ms cycle:
 
-- A key is **present** in a cycle if its sense pin shows a rising edge while its drive pin is pulsed.
-- A key is **absent** in a cycle if it shows no such edge.
+- A key is **present** in a cycle if its sense pin rises while its drive pin is pulsed.
+- A key is **absent** in a cycle if there is no rising edge.
 
 ## Reserved hardware
 
 | Resource | Use |
 |---|---|
-| RTC2 | Scan clock. 32.768 kHz, LFCLK only. |
-| TIMER1–4 | One `LowPowerCounter` per watched key (max 4 watched keys). |
-| GPIOTE CH0–7 | Watched drive pins (task mode) and watched sense pins (event mode). |
-| PPI CH0–16 | Wiring. CH17–31 belong to MPSL/SDC. |
-| PPI groups 0–5 | One group per watched drive pin. |
-| TIMER1–4 IRQs | CPU wake. |
+| RTC2 | Scan clock (32.768 kHz, LFCLK only) |
+| TIMER1–4 | One `LowPowerCounter` per watched key, so at most 4 watched keys |
+| EGU1 | Event for the group chain, and the "unknown key" wake |
+| GPIOTE CH0–7 | Watched drive pins (task mode), then watched sense pins (event mode) |
+| PPI CH0–16, groups 0–3 | Wiring. MPSL and SDC own CH17–31. |
+| TIMER1–4 and EGU1_SWI1 IRQs | CPU wake |
 
-## Scan cycle (all hardware, CPU asleep)
+## Scan cycle (hardware only)
 
-RTC2 runs at prescaler 0 (30.5 µs per tick). With `C` watched drive pins, each window is `W = 32 / C` ticks, so a full cycle is always about 1 ms.
+With `C` watched drive pins, each one gets a window of `32 / C` RTC2 ticks.
 
-- **Window start** (`RTC2.CC1 = W` → `RTC2.CLEAR`): the next drive pin goes HIGH, and its group becomes active.
-- **Pulse end** (`RTC2.CC0 = 1`): every watched drive pin goes LOW. The pulse is 1 tick (30.5 µs), and the dead time is `W − 1` ticks. Expected settling time is under 1 µs.
-- Drive pins that are not watched stay HIGH all the time. A new press on a sense pin that is not watched then raises that pin and fires a GPIO PORT event (existing `wait_for_high`).
+- **Window end.** `RTC2.CC1 = 32/C − 1` triggers `EGU1.TRIGGER0` and `RTC2.CLEAR`. A CLEAR triggered through PPI lands one tick late, so the window lasts `32/C` ticks.
+- **Window start.** On `EGU1.TRIGGERED0`, the active group sets the next drive pin HIGH, enables the next group and disables itself. The chain runs on an EGU event, as it did in prototype 2b, rather than directly on the RTC compare.
+- **Pulse end.** On `RTC2.CC0 = 1` (about 2 ticks into the window), the active group pulls its drive pin LOW and fires `COUNT` on each counter for a key on that drive pin.
+- **Sense edge in window `k`.** The group has one channel per watched sense pin `r`:
+  - If a watched key sits at (k, r), the channel clears that key's counter.
+  - Otherwise it triggers `EGU1.TRIGGER1`, which wakes the CPU because an unwatched key was pressed. Without this channel, a third key inside the rectangle of two held keys would never be seen.
+- **Unwatched drive pins** stay HIGH. A new press on an unwatched sense pin fires a GPIO PORT event, and LATCH catches even the short pulses. A new press on a watched sense pin keeps that pin HIGH. The keys on that pin then stop seeing edges and wake on first absence.
 
-### Group chain (C ≥ 2)
+**Hardware assumption H1.** Channels in a group don't fire for the event that enables the group. Prototype 2b observed this. If it fails, the chain cascades through every group within one tick.
 
-Group `G_k` is active during drive pin `k`'s window. It contains:
+### Counter values
 
-- `CC1 → SET(drive[k+1]), fork EN(G_{k+1})`
-- `CC1 → DIS(G_k), fork COUNT(first key on drive[k+1])`
-- `CC1 → COUNT(key)` for each further key on drive `k+1`
-- `IN(sense of key) → CLEAR(key counter)` for each key on drive `k`
+At pulse end, `COUNT` runs after any edge in the same window has already done `CLEAR`. So the counter is:
+- 1 after a present cycle.
+- `n + 1` after `n` consecutive absent cycles.
 
-With `C = 1` there is no group switching. `G_0` stays enabled, and its first channel forks `SET(drive[0])` with `COUNT(first key)`.
-
-**Hardware assumption H1.** When an event enables or disables a group, that change applies only to later events. Channels in the group that was just enabled do not fire for the event that enabled it. The `press_debounce_egu_window` (2b) and `depress_multi_one_row` (3b) prototypes observed this behaviour.
-
-### Per-key counter
-
-At the start of the key's window, `COUNT` runs. The rising edge on the key's sense pin, which happens while the drive pin is HIGH, then runs `CLEAR`. So the counter holds 0 after a present cycle. After `n` absent cycles it holds `n + 1` at the start of the next window.
+Software resets a counter to 1 with CLEAR followed by COUNT.
 
 - `CC[1] = 2`: **first absence**.
-- `CC[0] = N + 1`, with `N = debounce_time` (ms): **N consecutive absent cycles**.
+- `CC[0] = N + 1`, with `N = debounce_time`: **release confirmed**.
 
-### PPI budget (worst case: 4 keys)
+### PPI budget
 
-| Layout | RTC clear | Pulse end | Chain | Extra COUNT | CLEAR | Total |
-|---|---|---|---|---|---|---|
-| 4 drive pins × 1 key | 1 | 2 | 8 | 0 | 4 | 15 |
-| 2 × 2 | 1 | 1 | 4 | 2 | 4 | 12 |
-| 1 × 4 | 1 | 1 | 1 | 3 | 4 | 10 |
+The channel count is 1 + Σ⌈(keys on drive + 1)/2⌉ + chain (1 if C = 1, else 2C) + C × (watched sense pins).
 
-Everything fits within 17 channels. GPIOTE needs at most 4 drive + 4 sense = 8 channels.
+| Layout | Channels |
+|---|---|
+| 1 drive × 4 keys | 9 |
+| 2 keys, diagonal | 11 |
+| 2 × 2 full | 12 |
+| 4 drives on 1 sense pin | 17 |
+| 3 keys, all distinct | 19, so software fallback |
 
-## Watched keys and CPU wakes
+## Watching keys
 
-A key is **watched** when it is either:
-- **pending** (raw pressed, not yet reported), or
-- **held** (reported pressed).
+A key is watched while it reads pressed or is reported pressed.
+- **Pending:** not yet reported. Its press deadline is `debounce_time` after first seen.
+- **Held:** reported pressed.
 
-| Watch kind | Counter interrupts | Meaning of the wake |
+On every wake the CPU does this:
+1. Stop the hardware and give the pins back to GPIO. Counters keep their values.
+2. Scan raw levels in software, with a 1 µs settle time after each drive pin.
+3. Act on each watched key:
+
+| State | Condition | Action |
 |---|---|---|
-| Pending | `CC[1]` first absence | Bounce. Restart, or drop if released. |
-| Pending | CPU deadline `N` ms after arming | No absence for N cycles. **Report press**, switch to held. |
-| Held | `CC[1]` first absence (once, then masked) | Release started, or a new key masks this sense pin. Rescan for new keys. |
-| Held | `CC[0]` N absent cycles | **Report release**, stop watching. |
-| — | PORT on a sense pin that isn't watched | New press. Rescan. |
+| Held | `CC[0]` event | Report release, stop watching |
+| Held | Reads pressed | Reset counter (a present sample) |
+| Pending | Reads released | Stop watching. A new press restarts debounce |
+| Pending | Reads pressed, `CC[1]` event | A masked edge. Reset counter, keep deadline |
+| Pending | Reads pressed, deadline passed | Report press, reset counter, switch to held |
 
-Each keystroke then costs about four wakes:
-1. PORT event.
-2. Press confirm.
-3. Release start.
-4. Release confirm.
+4. Start watching any newly down keys.
+5. If more than 4 keys are down, or the wiring needs more than 17 channels, poll every 1 ms with software streak counters instead.
+6. Otherwise rewire and sleep until one of these happens:
+   - a counter IRQ: `CC[1]` while the key reads pressed, `CC[0]` while held;
+   - the EGU unknown-key wake;
+   - PORT on an unwatched sense pin;
+   - the earliest press deadline.
 
-### New press on a held sense pin
+`read_event` returns one transition at a time. Unreported hardware events stay latched and get picked up on the next call.
 
-Say key B is pressed on a drive pin that isn't watched, while held key A shares B's sense pin. B's drive pin is constantly HIGH, so A's sense pin stays high and A's pulse no longer produces a rising edge. A's counter reaches **first absence** within 2 cycles. The CPU then rescans, finds B, and starts watching it. B's drive pin is pulsed from then on, so A's edges come back. A is never falsely released, because its `CC[0]` needs N absent cycles.
-
-### Wake handling
-
-1. Stop RTC2, disable PPI channels 0–16, set the GPIOTE configs back to disabled, drive all drive pins LOW.
-2. Run a software scan of raw levels, with a short settle delay between drive pins.
-3. Update the watch list:
-   - Each watched key keeps its TIMER slot, so a counter keeps its value across the rebuild.
-   - Slots are cleared only when the key changes kind (pending → held) or restarts after a bounce.
-4. Emit KeyboardEvents for the confirmed transitions.
-5. If the list is empty, fall back to `wait_for_key` (all drive pins HIGH, PORT wake). Otherwise rebuild the wiring and sleep on: a TIMER IRQ, PORT on unwatched sense pins, or the earliest pending deadline.
-
-If more than 4 keys are raw-pressed, the matrix falls back to a 1 ms software poll with the same counting semantics until 4 or fewer are left.
+A typical keystroke costs four wakes: PORT, press deadline, release start (first absence), and release confirm.
 
 ## Known limits
 
-- **H1 needs measuring.** If it does not hold, the group chain cascades.
-- **Edge during a pulse.** If a new press lands exactly during a 30.5 µs pulse on a held sense pin, B is detected one cycle later through first absence.
-- **Rebuild gap.** Windows are not counted while the CPU is awake for a rebuild, which takes tens of µs.
-- **Deadline timing.** The press deadline uses `embassy_time` (RTC1), so the press confirmation time is ±1 cycle against the hardware count.
+- **H1 is still unmeasured for this chain.** Scope the drive pins with 2 and 3 watched drives.
+- **Three distinct keys use polling.** Three keys on distinct drive and sense pins exceed the PPI budget, so the matrix falls back to software polling.
+- **Late detection while a key is releasing.** A new key that masks a held key which already reads released is found only at that key's confirmed release, up to `debounce_time` late.
+- **Software polling counts irregularly.** After an event is returned, the next scan follows immediately, so streak counting is irregular for one sample.

@@ -44,8 +44,6 @@ const EGU_UNKNOWN_KEY: usize = 1;
 const FIRST_ABSENCE: u32 = 2;
 /// Counter value after `DEBOUNCE_THRESHOLD` cycles without a sense edge.
 const CONFIRMED_ABSENCE: u32 = DEBOUNCE_THRESHOLD as u32 + 1;
-/// Compare register used to read a counter's value.
-const CAPTURE_CC: usize = 3;
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 static WOKEN: AtomicBool = AtomicBool::new(false);
@@ -217,6 +215,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                     self.watches[slot] = None;
                     return Some(self.report(watch.row, watch.col, false));
                 }
+                // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
+                None if pressed => reset_counter(timer),
                 // The sense edge went missing although the key reads pressed: another key masked it.
                 Some(_) if pressed && timer.events_compare(1).read() != 0 => reset_counter(timer),
                 Some(deadline) if pressed && now >= deadline => {
@@ -395,24 +395,18 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         }
         debug_assert!(next_channel <= PPI_CHANNELS);
 
-        // Wake on a pending key's first absence or a held key's confirmed release. While a key reads
-        // pressed, its first absence means another key masks its sense pin, so wake for that too.
+        // A key that reads pressed wakes on its first absence: a bounce, the start of a release, or another
+        // key masking its sense pin. A held key also wakes on its confirmed release.
         WOKEN.store(false, Ordering::Release);
         egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
         egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
         for (slot, watch) in watched() {
             let timer = TIMERS[slot];
             let pressed = raw[watch.col][watch.row];
-            timer.events_compare(1).write_value(0);
             timer.intenset().write(|w| {
                 w.set_compare(0, watch.press_deadline.is_none());
                 w.set_compare(1, pressed);
             });
-            // A counter already past the threshold doesn't compare again until a sense edge clears it.
-            timer.tasks_capture(CAPTURE_CC).write_value(1);
-            if pressed && timer.cc(CAPTURE_CC).read() >= FIRST_ABSENCE {
-                WOKEN.store(true, Ordering::Release);
-            }
         }
 
         ppi.tasks_chg(0).en().write_value(1);
@@ -454,7 +448,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
         self.start_hardware(raw);
         let deadline = self.watches.iter().flatten().filter_map(|w| w.press_deadline).min();
-        let watched_rows: Vec<usize, MAX_WATCHED> = self.watches.iter().flatten().map(|w| w.row).collect();
+        let watched_rows: Vec<u8, MAX_WATCHED> = self.watches.iter().flatten().map(|w| self.rows[w.row].id).collect();
         let woken = poll_fn(|cx| {
             WAKER.register(cx.waker());
             if WOKEN.load(Ordering::Acquire) {
@@ -464,9 +458,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
         });
         // Watched sense pins pulse every cycle, so only unwatched ones can wait on the PORT event.
-        let mut row_index = 0..ROW;
         let new_press = select_array(self.rows.each_mut().map(|row| {
-            let watched = watched_rows.contains(&row_index.next().unwrap());
+            let watched = watched_rows.contains(&row.id);
             async move {
                 match watched {
                     true => pending().await,
