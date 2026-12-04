@@ -15,6 +15,8 @@ pub use crate::keymap::MatrixState;
 pub mod bidirectional_matrix;
 pub mod direct_pin;
 pub mod hc595_matrix;
+#[cfg(all(feature = "nrf52840", feature = "async_matrix"))]
+pub mod nrf_ppi;
 
 /// MatrixTrait is the trait for keyboard matrix.
 ///

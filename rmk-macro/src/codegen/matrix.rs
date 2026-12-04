@@ -1,6 +1,6 @@
 //! Initialize matrix initialization boilerplate of RMK
 //!
-use quote::quote;
+use quote::{format_ident, quote};
 use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, UniBodyConfig,
@@ -197,6 +197,22 @@ pub(crate) fn expand_matrix_input_output_pins(
     let input_pin_len = input_pins.len();
     let output_pin_len = output_pins.len();
 
+    // The nRF PPI matrix needs pin numbers for GPIOTE, which its pin wrappers record.
+    if chip.series == ChipSeries::Nrf52 {
+        assert!(
+            !row2col && async_matrix,
+            "The nRF PPI matrix supports only col2row matrices with the `async_matrix` feature"
+        );
+        let inputs = input_pins.iter().map(|pin| format_ident!("{pin}"));
+        let outputs = output_pins.iter().map(|pin| format_ident!("{pin}"));
+        return quote! {
+            let (mut row_pins, mut col_pins) = (
+                [#(::rmk::matrix::nrf_ppi::SensePin::new(p.#inputs, Irqs)),*],
+                [#(::rmk::matrix::nrf_ppi::DrivePin::new(p.#outputs)),*],
+            );
+        };
+    }
+
     // Get pin types
     let input_pin_type = get_input_pin_type(chip, async_matrix);
     let output_pin_type = get_output_pin_type(chip);
@@ -221,5 +237,29 @@ pub(crate) fn expand_matrix_input_output_pins(
             #pin_initialization
             (input_pins, output_pins)
         };
+    }
+}
+
+/// Construct the scanner for a `Normal` matrix whose pins are named `row_pins` and `col_pins`.
+///
+/// On nRF the PPI matrix debounces in hardware, so it takes no debouncer.
+pub(crate) fn expand_matrix_new(
+    chip: &ChipModel,
+    debouncer_type: &proc_macro2::TokenStream,
+    rows: proc_macro2::TokenStream,
+    cols: proc_macro2::TokenStream,
+    col2row: bool,
+    row_offset: usize,
+    col_offset: usize,
+) -> proc_macro2::TokenStream {
+    if chip.series == ChipSeries::Nrf52 {
+        quote! {
+            let mut matrix = ::rmk::matrix::nrf_ppi::PpiMatrix::<#rows, #cols, #row_offset, #col_offset>::new(row_pins, col_pins, Irqs);
+        }
+    } else {
+        quote! {
+            let debouncer = #debouncer_type::new();
+            let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #rows, #cols, #col2row, #row_offset, #col_offset>::new(row_pins, col_pins, debouncer);
+        }
     }
 }
