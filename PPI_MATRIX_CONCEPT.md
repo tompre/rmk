@@ -36,8 +36,8 @@ With `C` watched drive pins, each one gets a window of `32 / C` RTC2 ticks.
 - **Window start.** On `EGU1.TRIGGERED0`, the active group sets the next drive pin HIGH, enables the next group and disables itself. The chain runs on an EGU event, as it did in prototype 2b, rather than directly on the RTC compare.
 - **Pulse end.** On `RTC2.CC0 = 1` (about 2 ticks into the window), the active group pulls its drive pin LOW and fires `COUNT` on each counter for a key on that drive pin.
 - **Sense edge in window `k`.** The group has one channel per watched sense pin `r`:
-  - If a watched key sits at (k, r), the channel clears that key's counter.
-  - Otherwise it triggers `EGU1.TRIGGER1`, which wakes the CPU because an unwatched key was pressed. Without this channel, a third key inside the rectangle of two held keys would never be seen.
+  - If a watched key sits at (k, r) and read pressed at the last scan, the channel clears that key's counter.
+  - Otherwise it triggers `EGU1.TRIGGER1` to wake the CPU. Either an unwatched key was pressed, or a releasing key bounced. Without this channel, a third key inside the rectangle of two held keys would never be seen.
 - **Unwatched drive pins** stay HIGH. A new press on an unwatched sense pin fires a GPIO PORT event, and LATCH catches even the short pulses. A new press on a watched sense pin keeps that pin HIGH. The keys on that pin then stop seeing edges and wake on first absence.
 
 **Hardware assumption H1.** Channels in a group don't fire for the event that enables the group. Prototype 2b observed this. If it fails, the chain cascades through every group within one tick.
@@ -81,7 +81,7 @@ On every wake the CPU does this:
 | Held | `CC[0]` event | Report release, stop watching |
 | Held | Reads pressed | Reset counter (a present sample) |
 | Pending | Reads released | Stop watching. A new press restarts debounce |
-| Pending | Reads pressed, `CC[1]` event | A masked edge. Reset counter, keep deadline |
+| Pending | Reads pressed, `CC[1]` event | Reset counter. Restart the deadline unless an unwatched key on the same sense pin explains the missing edge |
 | Pending | Reads pressed, deadline passed | Report press, reset counter, switch to held |
 
 4. Start watching any newly down keys.
@@ -100,5 +100,5 @@ A typical keystroke costs four wakes: PORT, press deadline, release start (first
 
 - **H1 is still unmeasured for this chain.** Scope the drive pins with 2 and 3 watched drives.
 - **Three distinct keys use polling.** Three keys on distinct drive and sense pins exceed the PPI budget, so the matrix falls back to software polling.
-- **Late detection while a key is releasing.** A new key that masks a held key which already reads released is found only at that key's confirmed release, up to `debounce_time` late.
-- **Software polling counts irregularly.** After an event is returned, the next scan follows immediately, so streak counting is irregular for one sample.
+- **Late detection while a key is releasing.** A new key that masks a releasing held key is found at its first edge if that edge lands in the held key's window. Otherwise it is found at the confirmed release, up to `debounce_time` late.
+- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix clears on stop and again on start, and relies on the RTC running the tasks in order.

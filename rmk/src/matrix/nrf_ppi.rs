@@ -57,6 +57,8 @@ macro_rules! impl_wake_interrupt {
             unsafe fn on_interrupt() {
                 // The events stay set for the matrix to read.
                 pac::$peripheral.intenclr().write(|w| w.0 = u32::MAX);
+                // Flush the write so the interrupt doesn't pend again on return.
+                pac::$peripheral.intenclr().read();
                 WOKEN.store(true, Ordering::Release);
                 WAKER.wake();
             }
@@ -130,6 +132,8 @@ pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize
     polling: bool,
     /// Consecutive polled samples that disagree with `reported`.
     streaks: [[u16; ROW]; COL],
+    /// Key index where the current polling pass continues.
+    poll_resume: usize,
 }
 
 impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFSET: usize>
@@ -163,6 +167,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             embassy_nrf::interrupt::EGU1_SWI1,
         ] {
             irq.unpend();
+            // Priorities 0 and 1 belong to MPSL.
+            irq.set_priority(embassy_nrf::interrupt::Priority::P3);
             unsafe { irq.enable() };
         }
         let rtc = pac::RTC2;
@@ -180,6 +186,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             watches: [None; MAX_WATCHED],
             polling: false,
             streaks: [[0; ROW]; COL],
+            poll_resume: 0,
         }
     }
 
@@ -187,13 +194,13 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     fn scan(&mut self) -> [[bool; ROW]; COL] {
         let mut raw = [[false; ROW]; COL];
         for (col, levels) in self.cols.iter_mut().zip(raw.iter_mut()) {
+            // Let the sense pins discharge through the pull-downs (< 1 µs) from the previous drive pin.
+            cortex_m::asm::delay(64);
             col.set_high();
             for (row, level) in self.rows.iter().zip(levels.iter_mut()) {
                 *level = row.is_high();
             }
             col.set_low();
-            // Let the sense lines discharge through the pull-downs (< 1 µs) before the next drive pin.
-            cortex_m::asm::delay(64);
         }
         raw
     }
@@ -217,8 +224,23 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 }
                 // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
                 None if pressed => reset_counter(timer),
-                // The sense edge went missing although the key reads pressed: another key masked it.
-                Some(_) if pressed && timer.events_compare(1).read() != 0 => reset_counter(timer),
+                Some(_) if pressed && timer.events_compare(1).read() != 0 => {
+                    reset_counter(timer);
+                    // An unwatched key on the same sense pin hides the edge. Otherwise the key bounced,
+                    // which restarts its debounce.
+                    let masked = (0..COL).any(|col| {
+                        raw[col][watch.row]
+                            && !self
+                                .watches
+                                .iter()
+                                .flatten()
+                                .any(|w| (w.row, w.col) == (watch.row, col))
+                    });
+                    if !masked {
+                        watch.press_deadline = Some(now + debounce_time());
+                        self.watches[slot] = Some(watch);
+                    }
+                }
                 Some(deadline) if pressed && now >= deadline => {
                     reset_counter(timer);
                     watch.press_deadline = None;
@@ -242,6 +264,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             return self.poll(raw);
         }
         self.streaks = [[0; ROW]; COL];
+        self.poll_resume = 0;
         for &(row, col) in &down {
             if self.watches.iter().flatten().any(|w| (w.row, w.col) == (row, col)) {
                 continue;
@@ -258,21 +281,23 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         None
     }
 
-    /// Debounce in software with per-key streak counters, one sample per scan.
+    /// Debounce in software with per-key streak counters. Each pass samples every key once, resuming
+    /// after the key that returned an event.
     fn poll(&mut self, raw: &[[bool; ROW]; COL]) -> Option<KeyboardEvent> {
-        for col in 0..COL {
-            for row in 0..ROW {
-                if raw[col][row] == self.reported[col][row] {
-                    self.streaks[col][row] = 0;
-                    continue;
-                }
-                self.streaks[col][row] += 1;
-                if self.streaks[col][row] >= DEBOUNCE_THRESHOLD {
-                    self.streaks[col][row] = 0;
-                    return Some(self.report(row, col, raw[col][row]));
-                }
+        for key in self.poll_resume..ROW * COL {
+            let (col, row) = (key / ROW, key % ROW);
+            if raw[col][row] == self.reported[col][row] {
+                self.streaks[col][row] = 0;
+                continue;
+            }
+            self.streaks[col][row] += 1;
+            if self.streaks[col][row] >= DEBOUNCE_THRESHOLD {
+                self.streaks[col][row] = 0;
+                self.poll_resume = key + 1;
+                return Some(self.report(row, col, raw[col][row]));
             }
         }
+        self.poll_resume = 0;
         None
     }
 
@@ -309,7 +334,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 w.set_mode(GpioteMode::Task);
                 w.set_psel(id % 32);
                 w.set_port(id >= 32);
-                w.set_polarity(Polarity::Toggle);
+                w.set_polarity(Polarity::None);
                 w.set_outinit(Outinit::Low);
             });
         }
@@ -344,8 +369,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
         };
 
-        // RTC compares are synchronised from the 32 kHz domain. Like prototype 2b, the group chain
-        // runs on an EGU event instead.
+        // RTC compares are synchronised from the 32 kHz domain, so the group chain runs on an EGU event
+        // instead.
         wire(
             addr(rtc.events_compare(1)),
             addr(egu.tasks_trigger(EGU_WINDOW_END)),
@@ -384,16 +409,17 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 wire(window_end, addr(ppi.tasks_chg(g).dis()), 0, Some(g));
             }
 
-            // Sense edges in this window: the key there is present, or an unwatched key was pressed.
+            // A sense edge in this window means the key there is present. If no pressed key is
+            // expected there, an unwatched key was pressed or a releasing key bounced, so wake.
             for (i, &row) in sense.iter().enumerate() {
                 let task = match watched().find(|(_, w)| (w.row, w.col) == (row, col)) {
-                    Some((slot, _)) => addr(TIMERS[slot].tasks_clear()),
-                    None => addr(egu.tasks_trigger(EGU_UNKNOWN_KEY)),
+                    Some((slot, _)) if raw[col][row] => addr(TIMERS[slot].tasks_clear()),
+                    _ => addr(egu.tasks_trigger(EGU_UNKNOWN_KEY)),
                 };
                 wire(addr(gpiote.events_in(drive.len() + i)), task, 0, Some(g));
             }
         }
-        debug_assert!(next_channel <= PPI_CHANNELS);
+        assert!(next_channel <= PPI_CHANNELS);
 
         // A key that reads pressed wakes on its first absence: a bounce, the start of a release, or another
         // key masking its sense pin. A held key also wakes on its confirmed release.
@@ -417,7 +443,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Stop the scan and give all pins back to GPIO. Counters keep their values.
     fn stop_hardware(&mut self) {
+        // RTC tasks take effect up to ~46 µs late. Clearing now lets the clear land before the restart.
         pac::RTC2.tasks_stop().write_value(1);
+        pac::RTC2.tasks_clear().write_value(1);
         let ppi = pac::PPI;
         ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
         for g in 0..MAX_WATCHED {
@@ -448,7 +476,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
         self.start_hardware(raw);
         let deadline = self.watches.iter().flatten().filter_map(|w| w.press_deadline).min();
-        let watched_rows: Vec<u8, MAX_WATCHED> = self.watches.iter().flatten().map(|w| self.rows[w.row].id).collect();
         let woken = poll_fn(|cx| {
             WAKER.register(cx.waker());
             if WOKEN.load(Ordering::Acquire) {
@@ -458,8 +485,12 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
         });
         // Watched sense pins pulse every cycle, so only unwatched ones can wait on the PORT event.
+        let mut watched = (0..ROW)
+            .map(|row| self.watches.iter().flatten().any(|w| w.row == row))
+            .collect::<Vec<bool, ROW>>()
+            .into_iter();
         let new_press = select_array(self.rows.each_mut().map(|row| {
-            let watched = watched_rows.contains(&row.id);
+            let watched = watched.next().unwrap();
             async move {
                 match watched {
                     true => pending().await,
