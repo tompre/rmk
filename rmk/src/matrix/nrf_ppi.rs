@@ -4,7 +4,8 @@
 //! to a per-key TIMER counter, which counts consecutive cycles without an edge. Counter compares wake
 //! the CPU. See `PPI_MATRIX_CONCEPT.md` for the design.
 //!
-//! The matrix owns RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16, and PPI groups 0–3.
+//! The matrix owns RTC2, TIMER1–4 and EGU1 through [`Peripherals`]. It also uses GPIOTE channels 0–7, PPI
+//! channels 0–16 and PPI groups 0–3, which nothing else in RMK claims.
 
 use core::future::{pending, poll_fn};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +14,11 @@ use core::task::Poll;
 use embassy_futures::select::{select_array, select3};
 use embassy_nrf::gpio::{Input, InterruptHandler as GpioInterruptHandler, Level, Output, OutputDrive, Pin, Pull};
 use embassy_nrf::gpiote::GpiotePin;
-use embassy_nrf::interrupt::InterruptExt;
-use embassy_nrf::interrupt::typelevel::{self, Binding, Handler};
+use embassy_nrf::interrupt::Priority;
+use embassy_nrf::interrupt::typelevel::{self, Binding, Handler, Interrupt};
 use embassy_nrf::mode::Async;
 use embassy_nrf::pac::gpiote::vals::{Mode as GpioteMode, Outinit, Polarity};
-use embassy_nrf::{Peri, pac};
+use embassy_nrf::{Peri, pac, peripherals};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
@@ -123,7 +124,20 @@ struct Watch {
     press_deadline: Option<Instant>,
 }
 
+/// Peripherals the matrix drives through their registers. Owning them keeps other drivers off them.
+pub struct Peripherals {
+    pub rtc: Peri<'static, peripherals::RTC2>,
+    pub timers: (
+        Peri<'static, peripherals::TIMER1>,
+        Peri<'static, peripherals::TIMER2>,
+        Peri<'static, peripherals::TIMER3>,
+        Peri<'static, peripherals::TIMER4>,
+    ),
+    pub egu: Peri<'static, peripherals::EGU1>,
+}
+
 pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0> {
+    _peripherals: Peripherals,
     rows: [SensePin; ROW],
     cols: [DrivePin; COL],
     reported: [[bool; ROW]; COL],
@@ -142,6 +156,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     pub fn new(
         rows: [SensePin; ROW],
         cols: [DrivePin; COL],
+        peripherals: Peripherals,
         _irq: impl Binding<typelevel::TIMER1, InterruptHandler>
         + Binding<typelevel::TIMER2, InterruptHandler>
         + Binding<typelevel::TIMER3, InterruptHandler>
@@ -159,18 +174,17 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             timer.cc(1).write_value(FIRST_ABSENCE);
             timer.tasks_start().write_value(1);
         }
-        for irq in [
-            embassy_nrf::interrupt::TIMER1,
-            embassy_nrf::interrupt::TIMER2,
-            embassy_nrf::interrupt::TIMER3,
-            embassy_nrf::interrupt::TIMER4,
-            embassy_nrf::interrupt::EGU1_SWI1,
-        ] {
-            irq.unpend();
-            // Priorities 0 and 1 belong to MPSL.
-            irq.set_priority(embassy_nrf::interrupt::Priority::P3);
-            unsafe { irq.enable() };
+        // Set the priority before enabling: MPSL owns priorities 0 and 1.
+        fn enable<I: Interrupt>() {
+            I::set_priority(Priority::P3);
+            I::unpend();
+            unsafe { I::enable() };
         }
+        enable::<typelevel::TIMER1>();
+        enable::<typelevel::TIMER2>();
+        enable::<typelevel::TIMER3>();
+        enable::<typelevel::TIMER4>();
+        enable::<typelevel::EGU1_SWI1>();
         let rtc = pac::RTC2;
         rtc.prescaler().write(|w| w.set_prescaler(0));
         rtc.cc(0).write(|w| w.set_compare(1));
@@ -180,6 +194,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             w.set_compare(1, true);
         });
         Self {
+            _peripherals: peripherals,
             rows,
             cols,
             reported: [[false; ROW]; COL],
