@@ -61,7 +61,7 @@ The channel count is 1 + Σ⌈(keys on drive + 1)/2⌉ + chain (1 if C = 1, else
 |---|---|
 | 1 drive × 4 keys | 9 |
 | 2 keys, diagonal | 11 |
-| 2 × 2 full | 12 |
+| 2 × 2 full | 13 |
 | 4 drives on 1 sense pin | 17 |
 | 3 keys, all distinct | 19, so software fallback |
 
