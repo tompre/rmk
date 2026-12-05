@@ -4,13 +4,15 @@
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
+use crate::debounce::KeyState;
+
 use super::{
-    CONFIRMED_ABSENCE, COUNTERS, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState, MAX_WATCHED, RTC_CC_WINDOW_END, Watches,
+    CONFIRMED_ABSENCE, COUNTERS, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, WatchState, MAX_WATCHED, RTC_CC_WINDOW_END, Watches,
 };
 
 /// The matrix logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
-/// Stats buckets: idle or 0 keys, 1–4 drive pins or keys, and polling or 5+ keys.
+/// Stats buckets: idle or 0 keys, 1–4 output pins or keys, and polling or 5+ keys.
 const STATS_BUCKETS: usize = MAX_WATCHED + 2;
 
 /// What ended a sleep.
@@ -20,7 +22,7 @@ pub(super) enum Wake {
     Idle,
     /// The next polling sample is due.
     Poll,
-    /// A press on an unwatched sense pin.
+    /// A press on an unwatched input pin.
     Port,
     /// A press deadline passed.
     Deadline,
@@ -32,7 +34,7 @@ pub(super) enum Wake {
 #[derive(Default)]
 struct Counts {
     awake: Duration,
-    /// Time asleep while idle, with 1–4 drive pins in hardware, and while polling.
+    /// Time asleep while idle, with 1–4 output pins in hardware, and while polling.
     asleep: [Duration; STATS_BUCKETS],
     /// Time with 0–4 and with 5 or more keys down.
     keys_down: [Duration; STATS_BUCKETS],
@@ -50,10 +52,10 @@ struct Counts {
     releases: u32,
     /// Press debounces restarted by a missed edge.
     press_restarts: u32,
-    /// Pending keys that read released before their deadline.
+    /// Debouncing presses that read released before their deadline.
     short_taps: u32,
     polling_entries: u32,
-    /// Times the RTC2 counter ran past CC1, which stalls the scan.
+    /// Times the RTC2 counter ran past CC1, which stalls the PPI loop.
     rtc_overruns: u32,
     /// Shortest and longest time from first absence to confirmed release.
     release_ms: Option<(u64, u64)>,
@@ -108,7 +110,7 @@ impl Stats {
         self.counts.restart_waits += u32::from(waited);
     }
 
-    /// Run before stopping RTC2. A counter past CC1 means the scan stalled until the 24-bit wrap.
+    /// Run before stopping RTC2. A counter past CC1 means the PPI loop stalled until the 24-bit wrap.
     pub(super) fn check_rtc(&mut self) {
         let rtc = pac::RTC2;
         if rtc.counter().read().counter() > rtc.cc(RTC_CC_WINDOW_END).read().compare() + 1 {
@@ -123,8 +125,8 @@ impl Stats {
         slept_at: Instant,
         wake: Wake,
         watches: &Watches,
-        raw: &Grid<bool, ROW, COL>,
-        reported: &Grid<bool, ROW, COL>,
+        key_active: &Grid<bool, ROW, COL>,
+        key_states: &Grid<KeyState, ROW, COL>,
     ) {
         let now = Instant::now();
         let counts = &mut self.counts;
@@ -136,11 +138,11 @@ impl Stats {
             _ => (0..COL).filter(|&col| watches.has_col(col)).count(),
         };
         counts.asleep[bucket] += now - slept_at;
-        let down = raw
+        let down = key_active
             .iter()
             .flatten()
-            .zip(reported.iter().flatten())
-            .filter(|&(&raw, &reported)| raw || reported)
+            .zip(key_states.iter().flatten())
+            .filter(|&(&key_active, key_state)| key_active || key_state.pressed)
             .count();
         counts.keys_down[down.min(STATS_BUCKETS - 1)] += now - slept_at;
 
@@ -153,9 +155,9 @@ impl Stats {
                 // Only keys that read pressed have CC1 armed.
                 let mut first_absence = false;
                 for (slot, watch) in watches.iter() {
-                    if raw[watch.col][watch.row] && COUNTERS[slot].first_absence() {
+                    if key_active[watch.col][watch.row] && COUNTERS[slot].first_absence() {
                         first_absence = true;
-                        if watch.state == KeyState::Held {
+                        if watch.state == WatchState::Pressed {
                             self.absent_since[slot] = Some(now);
                         }
                     }
@@ -164,7 +166,7 @@ impl Stats {
                     counts.unknown_key_wakes += 1;
                 } else if watches
                     .iter()
-                    .any(|(slot, w)| w.state == KeyState::Held && COUNTERS[slot].confirmed_absence())
+                    .any(|(slot, w)| w.state == WatchState::Pressed && COUNTERS[slot].confirmed_absence())
                 {
                     counts.release_wakes += 1;
                 } else if first_absence {
@@ -202,7 +204,7 @@ impl Stats {
         let c = &self.counts;
         let ms = |d: &[Duration; STATS_BUCKETS]| d.map(|d| d.as_millis());
         info!(
-            "ppi stats over {} ms: awake {} us; asleep ms [idle, 1-4 drive pins, polling] {:?}; keys down ms [0-4, 5+] {:?}",
+            "ppi stats over {} ms: awake {} us; asleep ms [idle, 1-4 output pins, polling] {:?}; keys down ms [0-4, 5+] {:?}",
             (now - self.since).as_millis(),
             c.awake.as_micros(),
             ms(&c.asleep),

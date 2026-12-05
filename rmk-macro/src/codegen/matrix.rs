@@ -207,8 +207,8 @@ pub(crate) fn expand_matrix_input_output_pins(
         let outputs = output_pins.iter().map(|pin| format_ident!("{pin}"));
         return quote! {
             let (mut row_pins, mut col_pins) = (
-                [#(::rmk::matrix::nrf_ppi::SensePin::new(p.#inputs, Irqs)),*],
-                [#(::rmk::matrix::nrf_ppi::DrivePin::new(p.#outputs)),*],
+                [#(::rmk::matrix::nrf_ppi::PpiInputPin::new(p.#inputs, Irqs)),*],
+                [#(::rmk::matrix::nrf_ppi::PpiOutputPin::new(p.#outputs)),*],
             );
         };
     }
