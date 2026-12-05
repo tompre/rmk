@@ -1,15 +1,15 @@
-//! Measurements for checking the PPI watcher on hardware. None of this is needed for watching: the
-//! watcher calls these hooks and logs a summary every `STATS_INTERVAL`.
+//! Measurements for checking the PPI driver on hardware. None of this is needed for watching: the
+//! driver calls these hooks and logs a summary every `STATS_INTERVAL`.
 
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{COUNTERS, EGU_UNKNOWN_KEY, MAX_WATCHED, RTC_CC_WINDOW_END, WatchedKey};
+use super::{COUNTERS, EGU_UNKNOWN_KEY, MAX_SLOTS, RTC_CC_WINDOW_END, Slot};
 
-/// The watcher logs its stats at the first wake after this much time.
+/// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
-/// What ended a watch.
+/// What ended a `PpiKeyWatcher::watch`.
 #[derive(Clone, Copy)]
 pub(super) enum Wake {
     /// A press on an unwatched input pin.
@@ -20,11 +20,11 @@ pub(super) enum Wake {
     Interrupt,
 }
 
-/// Counters for checking the watcher on hardware, logged and reset every `STATS_INTERVAL`.
+/// Counters for checking the driver on hardware, logged and reset every `STATS_INTERVAL`.
 #[derive(Default)]
 struct Counts {
     /// Time watching with 1–4 output pins.
-    watching: [Duration; MAX_WATCHED],
+    watching: [Duration; MAX_SLOTS],
     port_wakes: u32,
     deadline_wakes: u32,
     first_absence_wakes: u32,
@@ -70,23 +70,23 @@ impl Stats {
         }
     }
 
-    /// Account a watch that started at `slept_at`. Run before reading the counters back.
-    pub(super) fn record_sleep(&mut self, slept_at: Instant, wake: Wake, keys: &[WatchedKey], output_pins: usize) {
+    /// Account a `watch` that started at `slept_at`. Run before reading the counters back.
+    pub(super) fn record_sleep(&mut self, slept_at: Instant, wake: Wake, slots: &[Slot], output_pins: usize) {
         let counts = &mut self.counts;
         counts.watching[output_pins - 1] += Instant::now() - slept_at;
         match wake {
             Wake::Port => counts.port_wakes += 1,
             Wake::Deadline => counts.deadline_wakes += 1,
             Wake::Interrupt => {
-                let mut counters = COUNTERS.iter().zip(keys);
+                let mut counters = COUNTERS.iter().zip(slots);
                 if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
                     counts.unknown_key_wakes += 1;
                 } else if counters
                     .clone()
-                    .any(|(counter, key)| key.pressed && counter.confirmed_absence())
+                    .any(|(counter, key)| key.pressed && counter.hit_confirmed_absence())
                 {
                     counts.release_wakes += 1;
-                } else if counters.any(|(counter, key)| key.active && counter.first_absence()) {
+                } else if counters.any(|(counter, key)| key.active && counter.hit_first_absence()) {
                     // Only keys that read pressed have the first absence armed.
                     counts.first_absence_wakes += 1;
                 } else {

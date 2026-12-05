@@ -549,7 +549,7 @@ pub(crate) fn expand_gpio_interrupts(
             interrupts
                 .entry(format_ident!("{irq}"))
                 .or_default()
-                .push(quote! { ::rmk::matrix::watched::nrf_ppi::InterruptHandler });
+                .push(quote! { ::rmk::matrix::watched::nrf_ppi::PpiInterruptHandler });
         }
     }
     interrupts

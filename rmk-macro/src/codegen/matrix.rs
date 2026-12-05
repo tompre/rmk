@@ -255,10 +255,10 @@ pub(crate) fn expand_matrix_new(
     if chip.series == ChipSeries::Nrf52 {
         quote! {
             let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
-                ::rmk::matrix::watched::nrf_ppi::PpiWatcher::new(
+                ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
                     row_pins,
                     col_pins,
-                    ::rmk::matrix::watched::nrf_ppi::Peripherals {
+                    ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
                         rtc: p.RTC2,
                         timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
                         egu: p.EGU1,
