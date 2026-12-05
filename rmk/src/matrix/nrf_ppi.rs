@@ -38,8 +38,7 @@ use heapless::Vec;
 
 use crate::DEBOUNCE_THRESHOLD;
 use crate::core_traits::Runnable;
-use crate::debounce::default_debouncer::DefaultDebouncer;
-use crate::debounce::{DebounceState, DebouncerTrait, KeyState};
+use crate::debounce::KeyState;
 use crate::event::{KeyboardEvent, publish_event_async};
 use crate::input_device::InputDevice;
 use crate::matrix::MatrixTrait;
@@ -56,10 +55,10 @@ const COUNTERS: [Counter; 4] = [
 ];
 const MAX_WATCHED: usize = COUNTERS.len();
 
-/// Counter value after one cycle without a input edge. A present cycle ends at 1 (CLEAR on the sense
+/// Counter value after one cycle without an input edge. A present cycle ends at 1 (CLEAR on the sense
 /// edge, then COUNT at pulse end), so `n` absent cycles read `n + 1`.
 const FIRST_ABSENCE: u32 = 2;
-/// Counter value after `DEBOUNCE_THRESHOLD` cycles without a input edge: the release is confirmed.
+/// Counter value after `DEBOUNCE_THRESHOLD` cycles without an input edge: the release is confirmed.
 const CONFIRMED_ABSENCE: u32 = DEBOUNCE_THRESHOLD as u32 + 1;
 const _: () = core::assert!(
     CONFIRMED_ABSENCE > FIRST_ABSENCE,
@@ -69,6 +68,8 @@ const _: () = core::assert!(
 const TIMER_CC_CONFIRMED_ABSENCE: usize = 0;
 /// TIMER compare channel that holds `FIRST_ABSENCE`.
 const TIMER_CC_FIRST_ABSENCE: usize = 1;
+/// TIMER compare channel that CAPTURE copies the count into.
+const TIMER_CC_CAPTURE: usize = 2;
 
 /// RTC2 ticks per cycle: 32 ticks of 30.5 µs.
 const CYCLE_TICKS: u32 = 32;
@@ -79,7 +80,7 @@ const RTC_CC_WINDOW_END: usize = 1;
 
 /// EGU1 event that hands the PPI loop to the next output pin.
 const EGU_NEXT_WINDOW: usize = 0;
-/// EGU1 event for a input edge in a window where no watched key explains it.
+/// EGU1 event for an input edge in a window where no watched key explains it.
 const EGU_UNKNOWN_KEY: usize = 1;
 
 /// PPI channels 17–31 belong to MPSL and the SoftDevice Controller.
@@ -101,10 +102,12 @@ pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize
     col_pins: [PpiOutputPin; COL],
     /// Reported state of each key.
     key_states: Grid<KeyState, ROW, COL>,
+    /// When each key started to read differently from its reported state, as in `DefaultDebouncer`.
+    /// The hardware keeps this in the counter instead while it debounces a release.
+    changed_at: Grid<Option<Instant>, ROW, COL>,
     watches: Watches,
-    /// Set while the keys to watch don't fit the hardware, which leaves debouncing to `debouncer`.
+    /// Set while the keys to watch don't fit the hardware, so every key is debounced in software.
     polling: bool,
-    debouncer: DefaultDebouncer<ROW, COL>,
     clock: WindowClock,
     stats: Stats,
 }
@@ -169,8 +172,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             col_pins,
             key_states: [[KeyState::new(); ROW]; COL],
             watches: Watches::default(),
+            changed_at: [[None; ROW]; COL],
             polling: false,
-            debouncer: DefaultDebouncer::new(),
             clock: WindowClock::new(),
             stats: Stats::new(),
         }
@@ -182,7 +185,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
             // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
             cortex_m::asm::delay(64);
-            // Reading a GPIO takes longer than a input pin needs to rise.
+            // Reading a GPIO takes longer than an input pin needs to rise.
             col_pin.set_high();
             for (row_pin, level) in self.row_pins.iter().zip(levels.iter_mut()) {
                 *level = row_pin.is_high();
@@ -213,28 +216,28 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                     self.stats.record_present(slot);
                 }
                 WatchState::Pressed => {}
-                WatchState::Debouncing { mut deadline } if pressed => {
+                WatchState::Debouncing if pressed => {
+                    let changed_at = &mut self.changed_at[watch.col][watch.row];
                     // A missed edge is a bounce, which restarts the debounce, unless a key on an
                     // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
                     let masked = (0..COL).any(|col| key_active[col][watch.row] && !wired.has_col(col));
                     if counter.first_absence() && !masked {
-                        deadline = now + DEBOUNCE_TIME;
+                        *changed_at = Some(now);
                         self.stats.record_press_restart();
                     }
                     counter.mark_present();
-                    let state = if now >= deadline {
-                        WatchState::Pressed
-                    } else {
-                        WatchState::Debouncing { deadline }
-                    };
-                    self.watches.slots[slot] = Some(Watch { state, ..watch });
-                    if state == WatchState::Pressed {
+                    if changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
+                        self.watches.slots[slot] = Some(Watch {
+                            state: WatchState::Pressed,
+                            ..watch
+                        });
                         return Some(self.report(watch.row, watch.col, true));
                     }
                 }
                 // One released sample restarts the press debounce, as in `DefaultDebouncer`.
-                WatchState::Debouncing { .. } => {
+                WatchState::Debouncing => {
                     self.watches.slots[slot] = None;
+                    self.changed_at[watch.col][watch.row] = None;
                     self.stats.record_short_tap();
                 }
             }
@@ -252,22 +255,26 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             .collect();
 
         if keys_to_watch.len() > MAX_WATCHED || ppi_channels_needed(&keys_to_watch) > FREE_PPI_CHANNELS {
-            self.watches = Watches::default();
             if !self.polling {
                 self.polling = true;
-                self.debouncer = DefaultDebouncer::new();
                 self.stats.record_polling_entry();
+                // Take over how long each releasing key has been absent. A cycle is about 1 ms.
+                for (slot, watch) in self.watches.iter() {
+                    let absent = COUNTERS[slot].absent_cycles();
+                    if watch.state == WatchState::Pressed && absent > 0 {
+                        self.changed_at[watch.col][watch.row] = Some(now - Duration::from_millis(absent.into()));
+                    }
+                }
+                self.watches = Watches::default();
             }
             for col in 0..COL {
                 for row in 0..ROW {
-                    let state = self.debouncer.detect_change_with_debounce(
-                        row,
-                        col,
-                        key_active[col][row],
-                        &self.key_states[col][row],
-                    );
-                    if let DebounceState::Debounced = state {
-                        return Some(self.report(row, col, key_active[col][row]));
+                    let active = key_active[col][row];
+                    let changed_at = &mut self.changed_at[col][row];
+                    if active == self.key_states[col][row].pressed {
+                        *changed_at = None;
+                    } else if now - *changed_at.get_or_insert(now) >= DEBOUNCE_TIME {
+                        return Some(self.report(row, col, active));
                     }
                 }
             }
@@ -281,14 +288,17 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
             // Watches are a subset of the at most `MAX_WATCHED` keys to watch, so a slot is free.
             let slot = self.watches.slots.iter().position(Option::is_none)?;
-            COUNTERS[slot].mark_present();
             self.stats.record_present(slot);
             let state = if self.key_states[col][row].pressed {
+                // Hand a release that polling started to the counter.
+                let releasing_since = self.changed_at[col][row].take().filter(|_| !key_active[col][row]);
+                let absent = releasing_since.map_or(0, |at| (now - at).as_millis());
+                COUNTERS[slot].mark_absent_for(absent as u32);
                 WatchState::Pressed
             } else {
-                WatchState::Debouncing {
-                    deadline: now + DEBOUNCE_TIME,
-                }
+                COUNTERS[slot].mark_present();
+                self.changed_at[col][row].get_or_insert(now);
+                WatchState::Debouncing
             };
             self.watches.slots[slot] = Some(Watch { row, col, state });
         }
@@ -297,6 +307,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     fn report(&mut self, row: usize, col: usize, pressed: bool) -> KeyboardEvent {
         self.key_states[col][row].pressed = pressed;
+        self.changed_at[col][row] = None;
         self.stats.record_report(pressed);
         KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, pressed)
     }
@@ -351,11 +362,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         }));
         let deadline = watches
             .iter()
-            .filter_map(|(_, w)| match w.state {
-                WatchState::Debouncing { deadline } => Some(deadline),
-                WatchState::Pressed => None,
-            })
-            .min();
+            .filter(|(_, w)| w.state == WatchState::Debouncing)
+            .filter_map(|(_, w)| self.changed_at[w.col][w.row])
+            .min()
+            .map(|at| at + DEBOUNCE_TIME);
         let press_deadline = async {
             match deadline {
                 Some(deadline) => Timer::at(deadline).await,
@@ -397,9 +407,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
 #[derive(Clone, Copy, PartialEq)]
 enum WatchState {
-    /// Active but not reported yet. The press is reported at `deadline` unless the key reads released
-    /// first.
-    Debouncing { deadline: Instant },
+    /// Active but not reported yet. The press is reported `DEBOUNCE_TIME` after `changed_at` unless the
+    /// key reads released first.
+    Debouncing,
     /// Reported pressed.
     Pressed,
 }
@@ -657,13 +667,26 @@ impl Counter {
 
     /// Start a new streak at 1, the value after a present cycle.
     fn mark_present(self) {
+        self.mark_absent_for(0);
+    }
+
+    /// Set the count as if the key had been absent for `cycles` cycles since it was last present.
+    fn mark_absent_for(self, cycles: u32) {
         let timer = self.0;
         // COUNT only works on a started timer, and the counter may have been shut down.
         timer.tasks_start().write_value(1);
         timer.tasks_clear().write_value(1);
-        timer.tasks_count().write_value(1);
+        for _ in 0..=cycles {
+            timer.tasks_count().write_value(1);
+        }
         timer.events_compare(TIMER_CC_CONFIRMED_ABSENCE).write_value(0);
         timer.events_compare(TIMER_CC_FIRST_ABSENCE).write_value(0);
+    }
+
+    /// Cycles the key has been absent since it was last present.
+    fn absent_cycles(self) -> u32 {
+        self.0.tasks_capture(TIMER_CC_CAPTURE).write_value(1);
+        self.0.cc(TIMER_CC_CAPTURE).read().saturating_sub(1)
     }
 
     /// Power the counter down while no key uses it. A started TIMER draws current even in low-power
