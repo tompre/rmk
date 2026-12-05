@@ -42,8 +42,13 @@ mod stats;
 use stats::{Stats, Wake};
 
 /// One counter per watched key.
-const TIMERS: [pac::timer::Timer; 4] = [pac::TIMER1, pac::TIMER2, pac::TIMER3, pac::TIMER4];
-const MAX_WATCHED: usize = TIMERS.len();
+const COUNTERS: [Counter; 4] = [
+    Counter(pac::TIMER1),
+    Counter(pac::TIMER2),
+    Counter(pac::TIMER3),
+    Counter(pac::TIMER4),
+];
+const MAX_WATCHED: usize = COUNTERS.len();
 
 /// Counter value after one cycle without a sense edge.
 const FIRST_ABSENCE: u32 = 2;
@@ -64,8 +69,6 @@ const CYCLE_TICKS: u32 = 32;
 const RTC_PULSE_END: usize = 0;
 /// RTC2 compare channel that ends the window.
 const RTC_WINDOW_END: usize = 1;
-/// RTC tasks take effect up to ~46 µs late. Waiting this long after STOP keeps a restart from racing it.
-const RTC_TASK_DELAY: Duration = Duration::from_micros(62);
 
 /// EGU1 event that hands the scan to the next drive pin.
 const EGU_NEXT_WINDOW: usize = 0;
@@ -92,7 +95,7 @@ pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize
     watches: Watches,
     /// Set while the down keys don't fit the hardware.
     polling: Option<Polling<ROW, COL>>,
-    rtc_stopped_at: Instant,
+    clock: ScanClock,
     stats: Stats,
 }
 
@@ -136,15 +139,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         + Binding<typelevel::TIMER4, InterruptHandler>
         + Binding<typelevel::EGU1_SWI1, InterruptHandler>,
     ) -> Self {
-        for timer in TIMERS {
-            timer
-                .mode()
-                .write(|w| w.set_mode(pac::timer::vals::Mode::LowPowerCounter));
-            timer
-                .bitmode()
-                .write(|w| w.set_bitmode(pac::timer::vals::Bitmode::_32bit));
-            timer.cc(CC_CONFIRMED_ABSENCE).write_value(CONFIRMED_ABSENCE);
-            timer.cc(CC_FIRST_ABSENCE).write_value(FIRST_ABSENCE);
+        for counter in COUNTERS {
+            counter.configure();
         }
         // Set the priority before enabling: MPSL owns priorities 0 and 1.
         fn enable<I: Interrupt>() {
@@ -157,14 +153,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         enable::<typelevel::TIMER3>();
         enable::<typelevel::TIMER4>();
         enable::<typelevel::EGU1_SWI1>();
-        let rtc = pac::RTC2;
-        rtc.prescaler().write(|w| w.set_prescaler(0));
-        rtc.cc(RTC_PULSE_END).write(|w| w.set_compare(1));
-        // RTC events reach PPI only when routed.
-        rtc.evtenset().write(|w| {
-            w.set_compare(RTC_PULSE_END, true);
-            w.set_compare(RTC_WINDOW_END, true);
-        });
         Self {
             _peripherals: peripherals,
             rows,
@@ -172,7 +160,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             reported: [[false; ROW]; COL],
             watches: Watches::default(),
             polling: None,
-            rtc_stopped_at: Instant::MIN,
+            clock: ScanClock::new(),
             stats: Stats::new(),
         }
     }
@@ -196,17 +184,17 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     /// Returns at most one transition; the caller runs again for the next one.
     fn update_watched(&mut self, raw: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
         for (slot, watch) in self.watches.iter().collect::<Vec<_, MAX_WATCHED>>() {
-            let timer = TIMERS[slot];
+            let counter = COUNTERS[slot];
             let pressed = raw[watch.col][watch.row];
             match watch.state {
-                KeyState::Held if reached(timer, CC_CONFIRMED_ABSENCE) => {
+                KeyState::Held if counter.confirmed_absence() => {
                     self.watches.slots[slot] = None;
                     self.stats.record_release(slot, now);
                     return Some(self.report(watch.row, watch.col, false));
                 }
                 // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
                 KeyState::Held if pressed => {
-                    reset_counter(timer);
+                    counter.restart();
                     self.stats.record_present(slot);
                 }
                 KeyState::Held => {}
@@ -214,11 +202,11 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                     // A missed edge is a bounce, which restarts the debounce, unless a key on an
                     // unwatched drive pin, which stays HIGH, holds the sense pin high and hides the edge.
                     let masked = (0..COL).any(|col| raw[col][watch.row] && !self.watches.drives(col));
-                    if reached(timer, CC_FIRST_ABSENCE) && !masked {
+                    if counter.first_absence() && !masked {
                         deadline = now + DEBOUNCE_TIME;
                         self.stats.record_press_restart();
                     }
-                    reset_counter(timer);
+                    counter.restart();
                     if now >= deadline {
                         self.watches.slots[slot] = Some(Watch {
                             state: KeyState::Held,
@@ -269,7 +257,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 continue;
             }
             let slot = self.watches.slots.iter().position(Option::is_none)?;
-            reset_counter(TIMERS[slot]);
+            COUNTERS[slot].restart();
             self.stats.record_present(slot);
             let state = if self.reported[col][row] {
                 KeyState::Held
@@ -291,12 +279,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Sleep until a watched key needs attention, an unwatched sense pin rises, or a press deadline passes.
     async fn sleep(&mut self, raw: &Grid<bool, ROW, COL>) -> Wake {
-        // A started TIMER draws current even in low-power counter mode while nothing counts, so free
-        // slots are shut down. STOP isn't enough: a stopped TIMER keeps drawing current (nRF52 anomaly
-        // 78). SHUTDOWN keeps the mode and compare values.
-        for (timer, watch) in TIMERS.iter().zip(self.watches.slots) {
+        for (counter, watch) in COUNTERS.iter().zip(self.watches.slots) {
             if watch.is_none() {
-                timer.tasks_shutdown().write_value(1);
+                counter.shutdown();
             }
         }
         if self.polling.is_some() {
@@ -308,10 +293,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             return Wake::Idle;
         }
 
-        let restart_at = self.rtc_stopped_at + RTC_TASK_DELAY;
-        self.stats.record_restart(restart_at);
-        Timer::at(restart_at).await;
-        self.start_hardware(raw);
+        self.start_hardware(raw).await;
 
         let interrupt = poll_fn(|cx| {
             WAKER.register(cx.waker());
@@ -355,14 +337,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     }
 
     /// Wire RTC2, GPIOTE and PPI for the watched keys and start the scan.
-    ///
-    /// Each driven column `driven_cols[g]` gets PPI group `g`, which is enabled only during its window:
-    /// - RTC2 window end → EGU1 next-window event and RTC2 CLEAR. Always enabled.
-    /// - EGU1 next-window event → this column's group sets the next column HIGH, enables the next
-    ///   group and disables itself.
-    /// - RTC2 pulse end → drive pin LOW, and COUNT on every watched key in this column.
-    /// - Sense edge in this window → CLEAR on the key's TIMER, or the EGU1 unknown-key wake.
-    fn start_hardware(&mut self, raw: &Grid<bool, ROW, COL>) {
+    async fn start_hardware(&mut self, raw: &Grid<bool, ROW, COL>) {
         let watches = self.watches;
         let (driven_cols, sensed_rows) = distinct_pins::<MAX_WATCHED>(watches.iter().map(|(_, w)| (w.row, w.col)));
         // Drive pins of unwatched keys stay HIGH, so a new press raises its sense pin.
@@ -371,113 +346,29 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 pin.set_high();
             }
         }
-
         // GPIOTE channels: driven columns first, then sensed rows.
-        let gpiote = pac::GPIOTE;
-        let row_channel = |i: usize| driven_cols.len() + i;
         for (ch, &col) in driven_cols.iter().enumerate() {
             self.cols[col].attach_gpiote(ch);
         }
         for (i, &row) in sensed_rows.iter().enumerate() {
-            self.rows[row].attach_gpiote(row_channel(i));
+            self.rows[row].attach_gpiote(driven_cols.len() + i);
         }
 
-        // A PPI-triggered RTC CLEAR lands one tick late, so a window of `CC + 1` ticks keeps the cycle
-        // at `CYCLE_TICKS`.
-        let rtc = pac::RTC2;
-        let window_ticks = CYCLE_TICKS / driven_cols.len() as u32;
-        rtc.cc(RTC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
+        self.clock.set_windows(driven_cols.len());
+        wire_ppi(&driven_cols, &sensed_rows, &watches, raw);
+        arm_wakes(&watches, raw);
 
-        let egu = pac::EGU1;
-        let ppi = pac::PPI;
-        let mut next_channel = 0;
-        // Connect `event` to one or two tasks on the next PPI channel, in `group` or always enabled.
-        let mut wire = |event: u32, tasks: &[u32], group: Option<usize>| {
-            let ch = next_channel;
-            assert!(ch < PPI_CHANNELS, "PPI matrix wiring would take MPSL's channels");
-            next_channel += 1;
-            ppi.ch(ch).eep().write_value(event);
-            ppi.ch(ch).tep().write_value(tasks[0]);
-            ppi.fork(ch).tep().write_value(tasks.get(1).copied().unwrap_or(0));
-            match group {
-                Some(group) => ppi.chg(group).modify(|w| w.set_ch(ch, true)),
-                None => ppi.chenset().write(|w| w.set_ch(ch, true)),
-            }
-        };
-
-        // RTC compares are synchronised from the 32 kHz domain, so the group chain runs on an EGU event
-        // instead.
-        wire(
-            addr(rtc.events_compare(RTC_WINDOW_END)),
-            &[addr(egu.tasks_trigger(EGU_NEXT_WINDOW)), addr(rtc.tasks_clear())],
-            None,
-        );
-        let pulse_end = addr(rtc.events_compare(RTC_PULSE_END));
-        let next_window = addr(egu.events_triggered(EGU_NEXT_WINDOW));
-        for (g, &col) in driven_cols.iter().enumerate() {
-            // A sense edge earlier in the window has already cleared the counter, so COUNT leaves it at 1
-            // for a present key.
-            let pulse_end_tasks: Vec<u32, { MAX_WATCHED + 1 }> = once(addr(gpiote.tasks_clr(g)))
-                .chain(
-                    watches
-                        .iter()
-                        .filter(|(_, w)| w.col == col)
-                        .map(|(slot, _)| addr(TIMERS[slot].tasks_count())),
-                )
-                .collect();
-            for tasks in pulse_end_tasks.chunks(2) {
-                wire(pulse_end, tasks, Some(g));
-            }
-
-            // A group's channels don't fire on the event that enables them (hardware assumption H1).
-            if driven_cols.len() == 1 {
-                wire(next_window, &[addr(gpiote.tasks_set(g))], Some(g));
-            } else {
-                let next = (g + 1) % driven_cols.len();
-                wire(
-                    next_window,
-                    &[addr(gpiote.tasks_set(next)), addr(ppi.tasks_chg(next).en())],
-                    Some(g),
-                );
-                wire(next_window, &[addr(ppi.tasks_chg(g).dis())], Some(g));
-            }
-
-            // If no watched key that reads pressed explains the edge, an unwatched key was pressed or
-            // a releasing key bounced, so wake.
-            for (i, &row) in sensed_rows.iter().enumerate() {
-                let task = match watches.iter().find(|(_, w)| (w.row, w.col) == (row, col)) {
-                    Some((slot, _)) if raw[col][row] => addr(TIMERS[slot].tasks_clear()),
-                    _ => addr(egu.tasks_trigger(EGU_UNKNOWN_KEY)),
-                };
-                wire(addr(gpiote.events_in(row_channel(i))), &[task], Some(g));
-            }
-        }
-
-        // A key that reads pressed wakes on its first absence: a bounce, the start of a release, or another
-        // key masking its sense pin. A held key also wakes on its confirmed release.
-        WOKEN.store(false, Ordering::Release);
-        egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
-        egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
-        for (slot, watch) in watches.iter() {
-            TIMERS[slot].intenset().write(|w| {
-                w.set_compare(CC_CONFIRMED_ABSENCE, watch.state == KeyState::Held);
-                w.set_compare(CC_FIRST_ABSENCE, raw[watch.col][watch.row]);
-            });
-        }
-
-        ppi.tasks_chg(0).en().write_value(1);
-        gpiote.tasks_set(0).write_value(1);
-        rtc.tasks_clear().write_value(1);
-        rtc.tasks_start().write_value(1);
+        // The first window starts now: its group is enabled and its drive pin goes HIGH.
+        pac::PPI.tasks_chg(0).en().write_value(1);
+        pac::GPIOTE.tasks_set(0).write_value(1);
+        let waited = self.clock.start().await;
+        self.stats.record_restart(waited);
     }
 
     /// Stop the scan and give all pins back to GPIO. Counters keep their values.
     fn stop_hardware(&mut self) {
         self.stats.check_rtc();
-        let rtc = pac::RTC2;
-        rtc.tasks_stop().write_value(1);
-        rtc.tasks_clear().write_value(1);
-        self.rtc_stopped_at = Instant::now();
+        self.clock.stop();
         let ppi = pac::PPI;
         ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
         for g in 0..MAX_WATCHED {
@@ -487,8 +378,8 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
         }
         pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
-        for timer in TIMERS {
-            timer.intenclr().write(|w| w.0 = u32::MAX);
+        for counter in COUNTERS {
+            counter.disarm();
         }
         for col in self.cols.iter_mut() {
             col.set_low();
@@ -630,19 +521,210 @@ fn distinct_pins<const N: usize>(keys: impl IntoIterator<Item = (usize, usize)>)
     (cols, rows)
 }
 
-/// Whether the counter reached compare channel `cc` since the last reset.
-fn reached(timer: pac::timer::Timer, cc: usize) -> bool {
-    timer.events_compare(cc).read() != 0
+/// Wire the scan for the watched keys. `driven_cols[g]` uses GPIOTE channel `g` and PPI group `g`, which
+/// is enabled only during its window. Sensed row `sensed_rows[i]` uses GPIOTE channel
+/// `driven_cols.len() + i`.
+///
+/// - RTC2 window end → EGU1 next-window event and RTC2 CLEAR. Always enabled.
+/// - EGU1 next-window event → the active group sets the next column HIGH, enables the next group and
+///   disables itself.
+/// - RTC2 pulse end → drive pin LOW, and COUNT on every watched key in the column.
+/// - Sense edge → CLEAR on the counter of the key at that column and row, or the EGU1 unknown-key wake.
+fn wire_ppi<const ROW: usize, const COL: usize>(
+    driven_cols: &[usize],
+    sensed_rows: &[usize],
+    watches: &Watches,
+    raw: &Grid<bool, ROW, COL>,
+) {
+    let (rtc, egu, gpiote, ppi) = (pac::RTC2, pac::EGU1, pac::GPIOTE, pac::PPI);
+    let mut next_channel = 0;
+    // Connect `event` to one or two tasks on the next PPI channel, in `group` or always enabled.
+    let mut wire = |event: u32, tasks: &[u32], group: Option<usize>| {
+        let ch = next_channel;
+        assert!(ch < PPI_CHANNELS, "PPI matrix wiring would take MPSL's channels");
+        next_channel += 1;
+        ppi.ch(ch).eep().write_value(event);
+        ppi.ch(ch).tep().write_value(tasks[0]);
+        ppi.fork(ch).tep().write_value(tasks.get(1).copied().unwrap_or(0));
+        match group {
+            Some(group) => ppi.chg(group).modify(|w| w.set_ch(ch, true)),
+            None => ppi.chenset().write(|w| w.set_ch(ch, true)),
+        }
+    };
+
+    // RTC compares are synchronised from the 32 kHz domain, so the group chain runs on an EGU event
+    // instead.
+    wire(
+        addr(rtc.events_compare(RTC_WINDOW_END)),
+        &[addr(egu.tasks_trigger(EGU_NEXT_WINDOW)), addr(rtc.tasks_clear())],
+        None,
+    );
+    let pulse_end = addr(rtc.events_compare(RTC_PULSE_END));
+    let next_window = addr(egu.events_triggered(EGU_NEXT_WINDOW));
+    for (g, &col) in driven_cols.iter().enumerate() {
+        // A sense edge earlier in the window has already cleared the counter, so COUNT leaves it at 1 for
+        // a present key.
+        let pulse_end_tasks: Vec<u32, { MAX_WATCHED + 1 }> = once(addr(gpiote.tasks_clr(g)))
+            .chain(
+                watches
+                    .iter()
+                    .filter(|(_, w)| w.col == col)
+                    .map(|(slot, _)| COUNTERS[slot].count_task()),
+            )
+            .collect();
+        for tasks in pulse_end_tasks.chunks(2) {
+            wire(pulse_end, tasks, Some(g));
+        }
+
+        // A group's channels don't fire on the event that enables them (hardware assumption H1).
+        if driven_cols.len() == 1 {
+            wire(next_window, &[addr(gpiote.tasks_set(g))], Some(g));
+        } else {
+            let next = (g + 1) % driven_cols.len();
+            wire(
+                next_window,
+                &[addr(gpiote.tasks_set(next)), addr(ppi.tasks_chg(next).en())],
+                Some(g),
+            );
+            wire(next_window, &[addr(ppi.tasks_chg(g).dis())], Some(g));
+        }
+
+        // If no watched key that reads pressed explains the edge, an unwatched key was pressed or a
+        // releasing key bounced, so wake.
+        for (i, &row) in sensed_rows.iter().enumerate() {
+            let task = match watches.iter().find(|(_, w)| (w.row, w.col) == (row, col)) {
+                Some((slot, _)) if raw[col][row] => COUNTERS[slot].clear_task(),
+                _ => addr(egu.tasks_trigger(EGU_UNKNOWN_KEY)),
+            };
+            wire(addr(gpiote.events_in(driven_cols.len() + i)), &[task], Some(g));
+        }
+    }
 }
 
-/// Start a new streak. The counter starts at 1, the value after a present cycle.
-fn reset_counter(timer: pac::timer::Timer) {
-    // COUNT only works on a started timer, and the slot may have been shut down.
-    timer.tasks_start().write_value(1);
-    timer.tasks_clear().write_value(1);
-    timer.tasks_count().write_value(1);
-    timer.events_compare(CC_CONFIRMED_ABSENCE).write_value(0);
-    timer.events_compare(CC_FIRST_ABSENCE).write_value(0);
+/// Enable the interrupts that wake the CPU. A key that reads pressed wakes on its first absence: a
+/// bounce, the start of a release, or another key masking its sense pin. A held key also wakes on its
+/// confirmed release. Any unexplained sense edge wakes through EGU1.
+fn arm_wakes<const ROW: usize, const COL: usize>(watches: &Watches, raw: &Grid<bool, ROW, COL>) {
+    WOKEN.store(false, Ordering::Release);
+    let egu = pac::EGU1;
+    egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
+    egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
+    for (slot, watch) in watches.iter() {
+        COUNTERS[slot].arm(raw[watch.col][watch.row], watch.state == KeyState::Held);
+    }
+}
+
+/// A watched key's TIMER in low-power counter mode. Its value is 1 after a cycle in which the key was
+/// present, and `n + 1` after `n` cycles without it.
+#[derive(Clone, Copy)]
+struct Counter(pac::timer::Timer);
+
+impl Counter {
+    fn configure(self) {
+        let timer = self.0;
+        timer
+            .mode()
+            .write(|w| w.set_mode(pac::timer::vals::Mode::LowPowerCounter));
+        timer
+            .bitmode()
+            .write(|w| w.set_bitmode(pac::timer::vals::Bitmode::_32bit));
+        timer.cc(CC_CONFIRMED_ABSENCE).write_value(CONFIRMED_ABSENCE);
+        timer.cc(CC_FIRST_ABSENCE).write_value(FIRST_ABSENCE);
+    }
+
+    /// Start a new streak at 1, the value after a present cycle.
+    fn restart(self) {
+        let timer = self.0;
+        // COUNT only works on a started timer, and the counter may have been shut down.
+        timer.tasks_start().write_value(1);
+        timer.tasks_clear().write_value(1);
+        timer.tasks_count().write_value(1);
+        timer.events_compare(CC_CONFIRMED_ABSENCE).write_value(0);
+        timer.events_compare(CC_FIRST_ABSENCE).write_value(0);
+    }
+
+    /// Power the counter down while no key uses it. A started TIMER draws current even in low-power
+    /// counter mode while nothing counts. STOP isn't enough: a stopped TIMER keeps drawing current (nRF52
+    /// anomaly 78). SHUTDOWN keeps the mode and compare values.
+    fn shutdown(self) {
+        self.0.tasks_shutdown().write_value(1);
+    }
+
+    /// The key missed a cycle since the last restart.
+    fn first_absence(self) -> bool {
+        self.0.events_compare(CC_FIRST_ABSENCE).read() != 0
+    }
+
+    /// The key missed `DEBOUNCE_THRESHOLD` cycles in a row: its release is confirmed.
+    fn confirmed_absence(self) -> bool {
+        self.0.events_compare(CC_CONFIRMED_ABSENCE).read() != 0
+    }
+
+    fn arm(self, first_absence: bool, confirmed_absence: bool) {
+        self.0.intenset().write(|w| {
+            w.set_compare(CC_FIRST_ABSENCE, first_absence);
+            w.set_compare(CC_CONFIRMED_ABSENCE, confirmed_absence);
+        });
+    }
+
+    fn disarm(self) {
+        self.0.intenclr().write(|w| w.0 = u32::MAX);
+    }
+
+    fn count_task(self) -> u32 {
+        addr(self.0.tasks_count())
+    }
+
+    fn clear_task(self) -> u32 {
+        addr(self.0.tasks_clear())
+    }
+}
+
+/// RTC2, which times the windows. Its tasks take effect up to ~46 µs late, so a START right after a STOP
+/// can race it. `start` waits until the last STOP has settled.
+struct ScanClock {
+    stopped_at: Instant,
+}
+
+impl ScanClock {
+    const TASK_DELAY: Duration = Duration::from_micros(62);
+
+    fn new() -> Self {
+        let rtc = pac::RTC2;
+        rtc.prescaler().write(|w| w.set_prescaler(0));
+        rtc.cc(RTC_PULSE_END).write(|w| w.set_compare(1));
+        // RTC events reach PPI only when routed.
+        rtc.evtenset().write(|w| {
+            w.set_compare(RTC_PULSE_END, true);
+            w.set_compare(RTC_WINDOW_END, true);
+        });
+        Self {
+            stopped_at: Instant::MIN,
+        }
+    }
+
+    /// Split each cycle into `count` windows. A PPI-triggered RTC CLEAR lands one tick late, so a window
+    /// of `CC + 1` ticks keeps the cycle at `CYCLE_TICKS`.
+    fn set_windows(&self, count: usize) {
+        let window_ticks = CYCLE_TICKS / count as u32;
+        pac::RTC2.cc(RTC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
+    }
+
+    fn stop(&mut self) {
+        pac::RTC2.tasks_stop().write_value(1);
+        pac::RTC2.tasks_clear().write_value(1);
+        self.stopped_at = Instant::now();
+    }
+
+    /// Start counting from 0. Returns whether it had to wait for the last STOP to settle.
+    async fn start(&self) -> bool {
+        let settled_at = self.stopped_at + Self::TASK_DELAY;
+        let waited = Instant::now() < settled_at;
+        Timer::at(settled_at).await;
+        pac::RTC2.tasks_clear().write_value(1);
+        pac::RTC2.tasks_start().write_value(1);
+        waited
+    }
 }
 
 /// PPI endpoint address of a task or event register.

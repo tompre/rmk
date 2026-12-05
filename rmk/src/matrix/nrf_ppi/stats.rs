@@ -5,8 +5,7 @@ use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
 use super::{
-    CC_CONFIRMED_ABSENCE, CC_FIRST_ABSENCE, CONFIRMED_ABSENCE, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState,
-    MAX_WATCHED, RTC_WINDOW_END, TIMERS, Watches, reached,
+    CONFIRMED_ABSENCE, COUNTERS, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState, MAX_WATCHED, RTC_WINDOW_END, Watches,
 };
 
 /// The matrix logs its stats at the first wake after this much time.
@@ -105,10 +104,8 @@ impl Stats {
         self.counts.polling_entries += 1;
     }
 
-    pub(super) fn record_restart(&mut self, restart_at: Instant) {
-        if Instant::now() < restart_at {
-            self.counts.restart_waits += 1;
-        }
+    pub(super) fn record_restart(&mut self, waited: bool) {
+        self.counts.restart_waits += u32::from(waited);
     }
 
     /// Run before stopping RTC2. A counter past CC1 means the scan stalled until the 24-bit wrap.
@@ -156,7 +153,7 @@ impl Stats {
                 // Only keys that read pressed have CC1 armed.
                 let mut first_absence = false;
                 for (slot, watch) in watches.iter() {
-                    if raw[watch.col][watch.row] && reached(TIMERS[slot], CC_FIRST_ABSENCE) {
+                    if raw[watch.col][watch.row] && COUNTERS[slot].first_absence() {
                         first_absence = true;
                         if watch.state == KeyState::Held {
                             self.absent_since[slot] = Some(now);
@@ -167,7 +164,7 @@ impl Stats {
                     counts.unknown_key_wakes += 1;
                 } else if watches
                     .iter()
-                    .any(|(slot, w)| w.state == KeyState::Held && reached(TIMERS[slot], CC_CONFIRMED_ABSENCE))
+                    .any(|(slot, w)| w.state == KeyState::Held && COUNTERS[slot].confirmed_absence())
                 {
                     counts.release_wakes += 1;
                 } else if first_absence {
