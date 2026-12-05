@@ -22,7 +22,7 @@ RMK's `DefaultDebouncer` reports a change once the new level has lasted `debounc
 | Resource | Use |
 |---|---|
 | RTC2 | Scan clock (32.768 kHz, LFCLK only) |
-| TIMER1–4 | One `LowPowerCounter` per watched key, so at most 4 watched keys |
+| TIMER1–4 | One `LowPowerCounter` per watched key, so at most 4 watched keys. Free TIMERs are shut down with SHUTDOWN: a started TIMER draws current even when nothing counts, and STOP alone doesn't end that (anomaly 78). |
 | EGU1 | Event for the group chain, and the "unknown key" wake |
 | GPIOTE CH0–7 | Watched drive pins (task mode), then watched sense pins (event mode) |
 | PPI CH0–16, groups 0–3 | Wiring. MPSL and SDC own CH17–31. |

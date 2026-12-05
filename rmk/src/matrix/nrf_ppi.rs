@@ -536,8 +536,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Sleep until a watched key needs attention, an unwatched sense pin rises, or a press deadline passes.
     async fn sleep(&mut self, raw: &Grid<bool, ROW, COL>) -> Wake {
-        // Free slots don't stay started. SHUTDOWN, not STOP, because a stopped TIMER keeps drawing
-        // current (nRF52 anomaly 78).
+        // A started TIMER draws current even in low-power counter mode while nothing counts, so free
+        // slots are shut down. STOP isn't enough: a stopped TIMER keeps drawing current (nRF52 anomaly
+        // 78). SHUTDOWN keeps the mode and compare values.
         for (timer, watch) in TIMERS.iter().zip(self.watches.0) {
             if watch.is_none() {
                 timer.tasks_shutdown().write_value(1);
