@@ -104,11 +104,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 {
     type Event = KeyboardEvent;
 
-    /// Each round stops the hardware, reads every key in software, acts on what the hardware counted,
-    /// and either returns a debounced transition or rewires the hardware and sleeps.
+    /// Each round reads every key in software, acts on what the hardware counted, and either returns a
+    /// debounced transition or starts the hardware scan and sleeps.
     async fn read_event(&mut self) -> KeyboardEvent {
         loop {
-            self.stop_hardware();
             let raw = self.scan();
             let now = Instant::now();
             let event = self
@@ -293,7 +292,16 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             return Wake::Idle;
         }
 
-        self.start_hardware(raw).await;
+        // Stops the scan when this function returns or is cancelled.
+        let _scan = RunningScan::start(
+            &mut self.cols,
+            &self.rows,
+            &mut self.clock,
+            &mut self.stats,
+            &self.watches,
+            raw,
+        )
+        .await;
 
         let interrupt = poll_fn(|cx| {
             WAKER.register(cx.waker());
@@ -333,56 +341,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             Either3::First(()) => Wake::Interrupt,
             Either3::Second(_) => Wake::Port,
             Either3::Third(()) => Wake::Deadline,
-        }
-    }
-
-    /// Wire RTC2, GPIOTE and PPI for the watched keys and start the scan.
-    async fn start_hardware(&mut self, raw: &Grid<bool, ROW, COL>) {
-        let watches = self.watches;
-        let (driven_cols, sensed_rows) = distinct_pins::<MAX_WATCHED>(watches.iter().map(|(_, w)| (w.row, w.col)));
-        // Drive pins of unwatched keys stay HIGH, so a new press raises its sense pin.
-        for (col, pin) in self.cols.iter_mut().enumerate() {
-            if !driven_cols.contains(&col) {
-                pin.set_high();
-            }
-        }
-        // GPIOTE channels: driven columns first, then sensed rows.
-        for (ch, &col) in driven_cols.iter().enumerate() {
-            self.cols[col].attach_gpiote(ch);
-        }
-        for (i, &row) in sensed_rows.iter().enumerate() {
-            self.rows[row].attach_gpiote(driven_cols.len() + i);
-        }
-
-        self.clock.set_windows(driven_cols.len());
-        wire_ppi(&driven_cols, &sensed_rows, &watches, raw);
-        arm_wakes(&watches, raw);
-
-        // The first window starts now: its group is enabled and its drive pin goes HIGH.
-        pac::PPI.tasks_chg(0).en().write_value(1);
-        pac::GPIOTE.tasks_set(0).write_value(1);
-        let waited = self.clock.start().await;
-        self.stats.record_restart(waited);
-    }
-
-    /// Stop the scan and give all pins back to GPIO. Counters keep their values.
-    fn stop_hardware(&mut self) {
-        self.stats.check_rtc();
-        self.clock.stop();
-        let ppi = pac::PPI;
-        ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
-        for g in 0..MAX_WATCHED {
-            ppi.chg(g).write(|w| w.0 = 0);
-        }
-        for ch in 0..GPIOTE_CHANNELS {
-            pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
-        }
-        pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
-        for counter in COUNTERS {
-            counter.disarm();
-        }
-        for col in self.cols.iter_mut() {
-            col.set_low();
         }
     }
 }
@@ -519,6 +477,76 @@ fn distinct_pins<const N: usize>(keys: impl IntoIterator<Item = (usize, usize)>)
         }
     }
     (cols, rows)
+}
+
+/// The hardware scan while it runs. Dropping it stops the scan and gives all pins back to GPIO, also when
+/// the future waiting on it is cancelled. Counters keep their values.
+struct RunningScan<'a, const COL: usize> {
+    cols: &'a mut [DrivePin; COL],
+    clock: &'a mut ScanClock,
+    stats: &'a mut Stats,
+}
+
+impl<'a, const COL: usize> RunningScan<'a, COL> {
+    /// Wire RTC2, GPIOTE and PPI for the watched keys and start the scan.
+    async fn start<const ROW: usize>(
+        cols: &'a mut [DrivePin; COL],
+        rows: &[SensePin; ROW],
+        clock: &'a mut ScanClock,
+        stats: &'a mut Stats,
+        watches: &Watches,
+        raw: &Grid<bool, ROW, COL>,
+    ) -> Self {
+        // From here on, dropping `scan` undoes everything below.
+        let scan = Self { cols, clock, stats };
+        let (driven_cols, sensed_rows) = distinct_pins::<MAX_WATCHED>(watches.iter().map(|(_, w)| (w.row, w.col)));
+        // Drive pins of unwatched keys stay HIGH, so a new press raises its sense pin.
+        for (col, pin) in scan.cols.iter_mut().enumerate() {
+            if !driven_cols.contains(&col) {
+                pin.set_high();
+            }
+        }
+        // GPIOTE channels: driven columns first, then sensed rows.
+        for (ch, &col) in driven_cols.iter().enumerate() {
+            scan.cols[col].attach_gpiote(ch);
+        }
+        for (i, &row) in sensed_rows.iter().enumerate() {
+            rows[row].attach_gpiote(driven_cols.len() + i);
+        }
+
+        scan.clock.set_windows(driven_cols.len());
+        wire_ppi(&driven_cols, &sensed_rows, watches, raw);
+        arm_wakes(watches, raw);
+
+        // The first window starts now: its group is enabled and its drive pin goes HIGH.
+        pac::PPI.tasks_chg(0).en().write_value(1);
+        pac::GPIOTE.tasks_set(0).write_value(1);
+        let waited = scan.clock.start().await;
+        scan.stats.record_restart(waited);
+        scan
+    }
+}
+
+impl<const COL: usize> Drop for RunningScan<'_, COL> {
+    fn drop(&mut self) {
+        self.stats.check_rtc();
+        self.clock.stop();
+        let ppi = pac::PPI;
+        ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
+        for g in 0..MAX_WATCHED {
+            ppi.chg(g).write(|w| w.0 = 0);
+        }
+        for ch in 0..GPIOTE_CHANNELS {
+            pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
+        }
+        pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
+        for counter in COUNTERS {
+            counter.disarm();
+        }
+        for col in self.cols.iter_mut() {
+            col.set_low();
+        }
+    }
 }
 
 /// Wire the scan for the watched keys. `driven_cols[g]` uses GPIOTE channel `g` and PPI group `g`, which
