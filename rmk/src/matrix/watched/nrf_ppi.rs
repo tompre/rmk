@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeyWatcher, WatchedKey};
+use super::{KeyWatcher, Watch, WatchedKey};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -83,6 +83,7 @@ const EGU_UNKNOWN_KEY: usize = 1;
 const FREE_PPI_CHANNELS: usize = 17;
 const GPIOTE_CHANNELS: usize = 8;
 const PPI_GROUPS: usize = 4;
+const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64);
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 static WOKEN: AtomicBool = AtomicBool::new(false);
@@ -132,6 +133,8 @@ impl<const ROW: usize, const COL: usize> PpiWatcher<ROW, COL> {
 }
 
 impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW, COL> {
+    type Watch<'a> = PpiWatch<'a, ROW, COL>;
+
     fn scan(&mut self) -> [[bool; ROW]; COL] {
         let mut key_active = [[false; ROW]; COL];
         for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
@@ -160,16 +163,17 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         }
     }
 
-    fn fits(&self, keys: &[WatchedKey]) -> bool {
+    fn try_watch<'a>(&'a mut self, keys: &'a mut [WatchedKey]) -> Option<PpiWatch<'a, ROW, COL>> {
         if keys.len() > MAX_WATCHED {
-            return false;
+            return None;
         }
+        let pins = UsedPins::of(keys);
         let mut channels = PpiChannels::counting();
-        wire_ppi(&mut channels, keys, &UsedPins::of(keys));
-        channels.used <= FREE_PPI_CHANNELS
-    }
+        wire_ppi(&mut channels, keys, &pins);
+        if channels.used > FREE_PPI_CHANNELS {
+            return None;
+        }
 
-    async fn watch(&mut self, keys: &mut [WatchedKey], until: Option<Instant>) {
         let now = Instant::now();
         for (counter, key) in COUNTERS.iter().zip(keys.iter()) {
             // A release debounce continues where it left off; a press debounce starts at "present".
@@ -179,53 +183,105 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         for counter in &COUNTERS[keys.len()..] {
             counter.shutdown();
         }
-        let pins = UsedPins::of(keys);
+
+        // From here on, dropping the watch undoes everything below.
+        let watch = PpiWatch {
+            watcher: self,
+            keys,
+            pins,
+            running: true,
+        };
+        let watcher = &mut *watch.watcher;
+        // Output pins of unwatched keys stay HIGH, so a new press raises its input pin.
+        for (col, pin) in watcher.col_pins.iter_mut().enumerate() {
+            if !watch.pins.cols.contains(&col) {
+                pin.set_high();
+            }
+        }
+        for (g, &col) in watch.pins.cols.iter().enumerate() {
+            watcher.col_pins[col].attach_gpiote(g);
+        }
+        for (i, &row) in watch.pins.rows.iter().enumerate() {
+            watcher.row_pins[row].attach_gpiote(watch.pins.input_channel(i));
+        }
+        watcher.clock.set_windows(watch.pins.cols.len());
+        wire_ppi(&mut PpiChannels::writing(), watch.keys, &watch.pins);
+        arm_wakes(watch.keys);
+        Some(watch)
+    }
+}
+
+/// Keys wired into the PPI loop. Dropping it stops the loop and gives all pins back to GPIO, also when
+/// the future waiting on it is cancelled.
+pub struct PpiWatch<'a, const ROW: usize, const COL: usize> {
+    watcher: &'a mut PpiWatcher<ROW, COL>,
+    keys: &'a mut [WatchedKey],
+    pins: UsedPins,
+    /// Cleared once `stop` has undone the wiring.
+    running: bool,
+}
+
+impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
+    async fn wait(mut self) {
+        // The first window starts now: its group is enabled and its output pin goes HIGH. If the clock
+        // has to settle first, this first pulse runs longer, which a present key survives.
+        pac::PPI.tasks_chg(0).en().write_value(1);
+        pac::GPIOTE.tasks_set(0).write_value(1);
+        let waited = self.watcher.clock.start().await;
+        self.watcher.stats.record_restart(waited);
 
         let slept_at = Instant::now();
-        let wake = {
-            // Stops the PPI loop when this block ends or the future is cancelled.
-            let run = PpiRun::start(&mut self.col_pins, &self.row_pins, &mut self.clock, keys, &pins).await;
-            self.stats.record_restart(run.waited);
-            let interrupt = poll_fn(|cx| {
-                WAKER.register(cx.waker());
-                if WOKEN.load(Ordering::Acquire) {
-                    Poll::Ready(())
+        let interrupt = poll_fn(|cx| {
+            WAKER.register(cx.waker());
+            if WOKEN.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        // Watched input pins pulse every cycle, so only the others can wait on the PORT event.
+        let watched_rows = &self.pins.rows;
+        let mut rows = 0..ROW;
+        let unwatched_row_rise = select_array(self.watcher.row_pins.each_mut().map(|row_pin| {
+            let watched = rows.next().is_some_and(|row| watched_rows.contains(&row));
+            async move {
+                if watched {
+                    pending().await
                 } else {
-                    Poll::Pending
+                    row_pin.pin.wait_for_high().await
                 }
-            });
-            // Watched input pins pulse every cycle, so only the others can wait on the PORT event.
-            let mut rows = 0..ROW;
-            let unwatched_row_rise = select_array(self.row_pins.each_mut().map(|row_pin| {
-                let watched = rows.next().is_some_and(|row| pins.rows.contains(&row));
-                async move {
-                    if watched {
-                        pending().await
-                    } else {
-                        row_pin.pin.wait_for_high().await
-                    }
-                }
-            }));
-            let deadline = async {
-                match until {
-                    Some(until) => Timer::at(until).await,
-                    None => pending().await,
-                }
-            };
-            let wake = match select3(interrupt, unwatched_row_rise, deadline).await {
-                Either3::First(()) => Wake::Interrupt,
-                Either3::Second(_) => Wake::Port,
-                Either3::Third(()) => Wake::Deadline,
-            };
-            self.stats.check_rtc();
-            wake
+            }
+        }));
+        // The hardware sees bounces but can't time a steady press, so wake when the earliest press
+        // debounce ends.
+        let press_debounce_end = self
+            .keys
+            .iter()
+            .filter(|key| !key.pressed)
+            .filter_map(|key| key.changed_at)
+            .min()
+            .map(|at| at + DEBOUNCE_TIME);
+        let deadline = async {
+            match press_debounce_end {
+                Some(at) => Timer::at(at).await,
+                None => pending().await,
+            }
         };
-        self.stats.record_sleep(slept_at, wake, keys, pins.cols.len());
+        let wake = match select3(interrupt, unwatched_row_rise, deadline).await {
+            Either3::First(()) => Wake::Interrupt,
+            Either3::Second(_) => Wake::Port,
+            Either3::Third(()) => Wake::Deadline,
+        };
+        self.watcher.stats.check_rtc();
+        self.stop();
+        self.watcher
+            .stats
+            .record_sleep(slept_at, wake, self.keys, self.pins.cols.len());
 
         // Read the counters back.
-        let key_active = self.scan();
+        let key_active = self.watcher.scan();
         let now = Instant::now();
-        for (counter, key) in COUNTERS.iter().zip(keys.iter_mut()) {
+        for (counter, key) in COUNTERS.iter().zip(self.keys.iter_mut()) {
             if key.pressed {
                 // A cycle is about 1 ms.
                 let absent = counter.absent_cycles();
@@ -234,14 +290,45 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
                 // A missed edge is a bounce, which restarts the press debounce, unless a key on an
                 // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
                 let row = key.pos.row as usize;
-                let masked = (0..COL).any(|col| key_active[col][row] && !pins.cols.contains(&col));
+                let masked = (0..COL).any(|col| key_active[col][row] && !self.pins.cols.contains(&col));
                 if counter.first_absence() && !masked {
                     key.changed_at = Some(now);
-                    self.stats.record_press_restart();
+                    self.watcher.stats.record_press_restart();
                 }
             }
         }
-        self.stats.log_if_due();
+        self.watcher.stats.log_if_due();
+    }
+}
+
+impl<const ROW: usize, const COL: usize> PpiWatch<'_, ROW, COL> {
+    /// Stop the PPI loop and undo the wiring. Counters keep their values.
+    fn stop(&mut self) {
+        if !core::mem::replace(&mut self.running, false) {
+            return;
+        }
+        self.watcher.clock.stop();
+        let ppi = pac::PPI;
+        ppi.chenclr().write(|w| w.0 = (1 << FREE_PPI_CHANNELS) - 1);
+        for g in 0..PPI_GROUPS {
+            ppi.chg(g).write(|w| w.0 = 0);
+        }
+        for ch in 0..GPIOTE_CHANNELS {
+            pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
+        }
+        pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
+        for counter in COUNTERS {
+            counter.disarm();
+        }
+        for col_pin in self.watcher.col_pins.iter_mut() {
+            col_pin.set_low();
+        }
+    }
+}
+
+impl<const ROW: usize, const COL: usize> Drop for PpiWatch<'_, ROW, COL> {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -272,76 +359,6 @@ impl UsedPins {
 
     fn input_channel(&self, i: usize) -> usize {
         self.cols.len() + i
-    }
-}
-
-/// The PPI loop while it runs. Dropping it stops the loop and gives all pins back to GPIO, also when the
-/// future waiting on it is cancelled. Counters keep their values.
-struct PpiRun<'a, const COL: usize> {
-    col_pins: &'a mut [PpiOutputPin; COL],
-    clock: &'a mut WindowClock,
-    /// Whether starting had to wait for RTC2 to settle.
-    waited: bool,
-}
-
-impl<'a, const COL: usize> PpiRun<'a, COL> {
-    /// Wire RTC2, GPIOTE and PPI for the watched keys and start the loop.
-    async fn start<const ROW: usize>(
-        col_pins: &'a mut [PpiOutputPin; COL],
-        row_pins: &[PpiInputPin; ROW],
-        clock: &'a mut WindowClock,
-        keys: &[WatchedKey],
-        pins: &UsedPins,
-    ) -> Self {
-        // From here on, dropping `run` undoes everything below.
-        let mut run = Self {
-            col_pins,
-            clock,
-            waited: false,
-        };
-        // Output pins of unwatched keys stay HIGH, so a new press raises its input pin.
-        for (col, pin) in run.col_pins.iter_mut().enumerate() {
-            if !pins.cols.contains(&col) {
-                pin.set_high();
-            }
-        }
-        for (g, &col) in pins.cols.iter().enumerate() {
-            run.col_pins[col].attach_gpiote(g);
-        }
-        for (i, &row) in pins.rows.iter().enumerate() {
-            row_pins[row].attach_gpiote(pins.input_channel(i));
-        }
-        run.clock.set_windows(pins.cols.len());
-        wire_ppi(&mut PpiChannels::writing(), keys, pins);
-        arm_wakes(keys);
-
-        // The first window starts now: its group is enabled and its output pin goes HIGH.
-        pac::PPI.tasks_chg(0).en().write_value(1);
-        pac::GPIOTE.tasks_set(0).write_value(1);
-        // If the clock has to settle first, this first pulse runs longer, which a present key survives.
-        run.waited = run.clock.start().await;
-        run
-    }
-}
-
-impl<const COL: usize> Drop for PpiRun<'_, COL> {
-    fn drop(&mut self) {
-        self.clock.stop();
-        let ppi = pac::PPI;
-        ppi.chenclr().write(|w| w.0 = (1 << FREE_PPI_CHANNELS) - 1);
-        for g in 0..PPI_GROUPS {
-            ppi.chg(g).write(|w| w.0 = 0);
-        }
-        for ch in 0..GPIOTE_CHANNELS {
-            pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
-        }
-        pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
-        for counter in COUNTERS {
-            counter.disarm();
-        }
-        for col_pin in self.col_pins.iter_mut() {
-            col_pin.set_low();
-        }
     }
 }
 

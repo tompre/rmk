@@ -16,6 +16,7 @@ pub mod nrf_ppi;
 /// Most keys any watcher can watch at once. More keys are polled in software.
 const MAX_WATCHED: usize = 8;
 const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64);
+const SCAN_INTERVAL: Duration = Duration::from_micros(crate::MATRIX_SCAN_INTERVAL_US as u64);
 
 /// A key the watcher debounces, with its debounce state.
 #[derive(Clone, Copy)]
@@ -37,22 +38,29 @@ pub trait KeyWatcher<const ROW: usize, const COL: usize> {
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
 
-    /// Whether the hardware can watch all of `keys` at once.
-    fn fits(&self, keys: &[WatchedKey]) -> bool;
+    /// Load the keys' debounce state into the hardware and wire it to watch them, or return `None` if
+    /// the hardware can't watch them all at once. Dropping the watch undoes the wiring.
+    fn try_watch<'a>(&'a mut self, keys: &'a mut [WatchedKey]) -> Option<Self::Watch<'a>>;
 
-    /// Load the keys' debounce state into the hardware and sleep until one of them may have changed, a
-    /// new key is pressed, or `until`, when the earliest press debounce ends. Then write what the
-    /// hardware sampled back into `changed_at`.
-    async fn watch(&mut self, keys: &mut [WatchedKey], until: Option<Instant>);
+    type Watch<'a>: Watch
+    where
+        Self: 'a;
+}
+
+/// Keys wired into the hardware.
+pub trait Watch {
+    /// Sleep until a watched key may have changed or a new key is pressed. Then write what the hardware
+    /// sampled back into the keys' `changed_at`.
+    async fn wait(self);
 }
 
 /// How the matrix waits for the next change.
 enum Wait {
     /// No key is active or pressed: sleep until any key is pressed.
     AnyKey,
-    /// The keys don't fit the watcher: scan again after one scan interval.
+    /// Too many keys for any watcher: scan again after one scan interval.
     Poll,
-    /// Let the watcher debounce these keys while the CPU sleeps.
+    /// Let the watcher debounce these keys while the CPU sleeps, or poll if they don't fit it.
     Watch(Vec<WatchedKey, MAX_WATCHED>),
 }
 
@@ -85,13 +93,17 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
                 if active == self.key_states[col][row].pressed {
                     *changed_at = None;
                 } else if now - *changed_at.get_or_insert(now) >= DEBOUNCE_TIME {
-                    self.report(row, col, active).await;
+                    let pos = KeyPos {
+                        row: row as u8,
+                        col: col as u8,
+                    };
+                    self.report(pos, active).await;
                 }
             }
         }
     }
 
-    /// Watch every key that is active or reported pressed, if the watcher can take them all.
+    /// Watch every key that is active or reported pressed.
     fn choose_wait(&self, key_active: &[[bool; ROW]; COL]) -> Wait {
         let mut keys = Vec::new();
         for col in 0..COL {
@@ -115,39 +127,25 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
                 }
             }
         }
-        if keys.is_empty() {
-            Wait::AnyKey
-        } else if self.watcher.fits(&keys) {
-            Wait::Watch(keys)
-        } else {
-            Wait::Poll
-        }
+        if keys.is_empty() { Wait::AnyKey } else { Wait::Watch(keys) }
     }
 
-    /// Sleep in the watcher, then take over what it sampled.
-    async fn watch(&mut self, keys: &mut [WatchedKey]) {
-        let press_debounce_end = keys
-            .iter()
-            .filter(|key| !key.pressed)
-            .filter_map(|key| key.changed_at)
-            .min()
-            .map(|at| at + DEBOUNCE_TIME);
-        self.watcher.watch(keys, press_debounce_end).await;
-
+    /// Take over what the watcher sampled for `keys`.
+    async fn take_over(&mut self, keys: &[WatchedKey]) {
         let now = Instant::now();
-        for key in keys.iter() {
-            let (row, col) = (key.pos.row as usize, key.pos.col as usize);
+        for key in keys {
             // The hardware sampled before the next scan, so a release it confirmed wins over a pressed
             // reading, which then debounces as a new press.
             if key.pressed && key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
-                self.report(row, col, false).await;
+                self.report(key.pos, false).await;
             } else {
-                self.changed_at[col][row] = key.changed_at;
+                self.changed_at[key.pos.col as usize][key.pos.row as usize] = key.changed_at;
             }
         }
     }
 
-    async fn report(&mut self, row: usize, col: usize, pressed: bool) {
+    async fn report(&mut self, pos: KeyPos, pressed: bool) {
+        let (row, col) = (pos.row as usize, pos.col as usize);
         self.key_states[col][row].pressed = pressed;
         self.changed_at[col][row] = None;
         let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, pressed);
@@ -164,8 +162,15 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
             self.debounce(&key_active).await;
             match self.choose_wait(&key_active) {
                 Wait::AnyKey => self.watcher.wait_for_any_key().await,
-                Wait::Poll => Timer::after(Duration::from_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US))).await,
-                Wait::Watch(mut keys) => self.watch(&mut keys).await,
+                Wait::Poll => Timer::after(SCAN_INTERVAL).await,
+                Wait::Watch(mut keys) => {
+                    let Some(watch) = self.watcher.try_watch(&mut keys) else {
+                        Timer::after(SCAN_INTERVAL).await;
+                        continue;
+                    };
+                    watch.wait().await;
+                    self.take_over(&keys).await;
+                }
             }
         }
     }
