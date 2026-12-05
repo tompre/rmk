@@ -35,8 +35,9 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeyPos, KeyWatcher, WatchedKey};
+use super::{KeyWatcher, WatchedKey};
 use crate::DEBOUNCE_THRESHOLD;
+use crate::event::KeyPos;
 
 mod stats;
 use stats::{Stats, Wake};
@@ -232,7 +233,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
             } else {
                 // A missed edge is a bounce, which restarts the press debounce, unless a key on an
                 // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
-                let row = key.pos.row;
+                let row = key.pos.row as usize;
                 let masked = (0..COL).any(|col| key_active[col][row] && !pins.cols.contains(&col));
                 if counter.first_absence() && !masked {
                     key.changed_at = Some(now);
@@ -258,11 +259,12 @@ impl UsedPins {
             rows: Vec::new(),
         };
         for key in keys {
-            if !pins.cols.contains(&key.pos.col) {
-                pins.cols.push(key.pos.col).ok();
+            let (row, col) = (key.pos.row as usize, key.pos.col as usize);
+            if !pins.cols.contains(&col) {
+                pins.cols.push(col).ok();
             }
-            if !pins.rows.contains(&key.pos.row) {
-                pins.rows.push(key.pos.row).ok();
+            if !pins.rows.contains(&row) {
+                pins.rows.push(row).ok();
             }
         }
         pins
@@ -421,7 +423,7 @@ fn wire_ppi(channels: &mut PpiChannels, keys: &[WatchedKey], pins: &UsedPins) {
                 COUNTERS
                     .iter()
                     .zip(keys)
-                    .filter(|(_, key)| key.pos.col == col)
+                    .filter(|(_, key)| usize::from(key.pos.col) == col)
                     .map(|(counter, _)| counter.count_task()),
             )
             .collect();
@@ -445,7 +447,11 @@ fn wire_ppi(channels: &mut PpiChannels, keys: &[WatchedKey], pins: &UsedPins) {
         // other edge means an unwatched key was pressed or a releasing key bounced, so wake.
         for (i, &row) in pins.rows.iter().enumerate() {
             let edge = PpiEvent::of(gpiote.events_in(pins.input_channel(i)));
-            let key = COUNTERS.iter().zip(keys).find(|(_, key)| key.pos == KeyPos { row, col });
+            let pos = KeyPos {
+                row: row as u8,
+                col: col as u8,
+            };
+            let key = COUNTERS.iter().zip(keys).find(|(_, key)| key.pos == pos);
             let task = match key {
                 Some((counter, key)) if key.active => counter.clear_task(),
                 _ => wake_on_unknown_key,
