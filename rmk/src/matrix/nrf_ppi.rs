@@ -422,6 +422,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
             let slot = self.watches.iter().position(Option::is_none)?;
             reset_counter(TIMERS[slot]);
+            self.stats.absent_since[slot] = None;
             let press_deadline = (!self.reported[col][row]).then(|| now + debounce_time());
             self.watches[slot] = Some(Watch {
                 row,
