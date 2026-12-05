@@ -54,6 +54,16 @@ pub trait Watch {
     async fn wait(self) -> Vec<WatchedKey, MAX_WATCHED>;
 }
 
+/// How the matrix waits for the next change.
+enum Wait<'a, W, T> {
+    /// No key is active or pressed: sleep in the watcher until any key is pressed.
+    AnyKey(&'a mut W),
+    /// The keys don't fit the watcher: scan again after one scan interval.
+    Poll,
+    /// The watcher debounces the keys while the CPU sleeps.
+    Watch(T),
+}
+
 pub struct WatchedMatrix<W, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
 {
     watcher: W,
@@ -93,10 +103,8 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         }
     }
 
-    /// Sleep until the next change: in the watcher with every key that is active or reported pressed,
-    /// until any key is pressed if there is none, or for one scan interval if the watcher can't take
-    /// them all. Returns the keys the watcher sampled.
-    async fn wait(&mut self, key_active: &[[bool; ROW]; COL]) -> Option<Vec<WatchedKey, MAX_WATCHED>> {
+    /// Watch every key that is active or reported pressed, or poll if the watcher can't take them all.
+    fn choose_wait(&mut self, key_active: &[[bool; ROW]; COL]) -> Wait<'_, W, W::Watch<'_>> {
         let mut keys = Vec::new();
         for col in 0..COL {
             for row in 0..ROW {
@@ -115,21 +123,16 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
                     changed_at: self.changed_at[col][row],
                 };
                 if keys.push(key).is_err() {
-                    Timer::after(SCAN_INTERVAL).await;
-                    return None;
+                    return Wait::Poll;
                 }
             }
         }
         if keys.is_empty() {
-            self.watcher.wait_for_any_key().await;
-            return None;
+            return Wait::AnyKey(&mut self.watcher);
         }
         match self.watcher.get_watch(keys) {
-            Some(watch) => Some(watch.wait().await),
-            None => {
-                Timer::after(SCAN_INTERVAL).await;
-                None
-            }
+            Some(watch) => Wait::Watch(watch),
+            None => Wait::Poll,
         }
     }
 
@@ -163,7 +166,18 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         loop {
             let key_active = self.watcher.scan();
             self.debounce(&key_active).await;
-            if let Some(keys) = self.wait(&key_active).await {
+            let sampled = match self.choose_wait(&key_active) {
+                Wait::AnyKey(watcher) => {
+                    watcher.wait_for_any_key().await;
+                    None
+                }
+                Wait::Poll => {
+                    Timer::after(SCAN_INTERVAL).await;
+                    None
+                }
+                Wait::Watch(watch) => Some(watch.wait().await),
+            };
+            if let Some(keys) = sampled {
                 self.take_over(&keys).await;
             }
         }
