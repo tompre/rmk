@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeyGrid, KeyWatcher, Watch};
+use super::{KeyGrid, KeyState, KeyWatcher, Watch};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -170,85 +170,75 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         }
     }
 
-    fn get_watch<'a>(&'a mut self, keys: &'a mut KeyGrid<ROW, COL>) -> Option<PpiWatch<'a, ROW, COL>> {
-        let mut watched = Vec::new();
-        for (col, keys_on_col) in keys.iter().enumerate() {
-            for (row, key) in keys_on_col.iter().enumerate() {
-                if key.needs_watching() {
-                    let pos = KeyPos {
-                        row: row as u8,
-                        col: col as u8,
-                    };
-                    watched
-                        .push(WatchedKey {
-                            pos,
-                            pressed: key.pressed,
-                            active: key.active,
-                            changed_at: key.changed_at,
-                        })
-                        .ok()?;
-                }
-            }
+    fn get_watch(&mut self) -> PpiWatch<'_, ROW, COL> {
+        PpiWatch {
+            watcher: self,
+            watched: Vec::new(),
+            running: false,
         }
-        let pins = UsedPins::of(&watched);
-        let mut channels = PpiChannels::counting();
-        wire_ppi(&mut channels, &watched, &pins);
-        if channels.used > FREE_PPI_CHANNELS {
-            return None;
-        }
+    }
+}
 
+/// Keys to watch with the PPI loop. While `wait` runs, dropping it stops the loop and gives all pins back
+/// to GPIO, also when the future waiting on it is cancelled.
+pub struct PpiWatch<'a, const ROW: usize, const COL: usize> {
+    watcher: &'a mut PpiWatcher<ROW, COL>,
+    watched: Vec<WatchedKey, MAX_WATCHED>,
+    /// Set while the PPI loop is wired, until `stop` undoes the wiring.
+    running: bool,
+}
+
+impl<const ROW: usize, const COL: usize> Watch<ROW, COL> for PpiWatch<'_, ROW, COL> {
+    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool {
+        let key = WatchedKey {
+            pos,
+            pressed: key.pressed,
+            active: key.active,
+            changed_at: key.changed_at,
+        };
+        if self.watched.push(key).is_err() {
+            return false;
+        }
+        let mut channels = PpiChannels::counting();
+        wire_ppi(&mut channels, &self.watched, &UsedPins::of(&self.watched));
+        if channels.used > FREE_PPI_CHANNELS {
+            self.watched.pop();
+            return false;
+        }
+        true
+    }
+
+    async fn wait(mut self, keys: &mut KeyGrid<ROW, COL>) {
         let now = Instant::now();
-        for (counter, key) in COUNTERS.iter().zip(watched.iter()) {
+        for (counter, key) in COUNTERS.iter().zip(self.watched.iter()) {
             // A release debounce continues where it left off; a press debounce starts at "present".
             let absent = key.changed_at.filter(|_| key.pressed).map_or(0, |at| (now - at).as_millis());
             counter.mark_absent_for(absent as u32);
         }
-        for counter in &COUNTERS[watched.len()..] {
+        for counter in &COUNTERS[self.watched.len()..] {
             counter.shutdown();
         }
 
         // From here on, dropping the watch undoes everything below.
-        let watch = PpiWatch {
-            watcher: self,
-            keys,
-            watched,
-            pins,
-            running: true,
-        };
-        let watcher = &mut *watch.watcher;
+        self.running = true;
+        let pins = UsedPins::of(&self.watched);
+        let watcher = &mut *self.watcher;
         // Output pins of unwatched keys stay HIGH, so a new press raises its input pin.
         for (col, pin) in watcher.col_pins.iter_mut().enumerate() {
-            if !watch.pins.cols.contains(&col) {
+            if !pins.cols.contains(&col) {
                 pin.set_high();
             }
         }
-        for (g, &col) in watch.pins.cols.iter().enumerate() {
+        for (g, &col) in pins.cols.iter().enumerate() {
             watcher.col_pins[col].attach_gpiote(g);
         }
-        for (i, &row) in watch.pins.rows.iter().enumerate() {
-            watcher.row_pins[row].attach_gpiote(watch.pins.input_channel(i));
+        for (i, &row) in pins.rows.iter().enumerate() {
+            watcher.row_pins[row].attach_gpiote(pins.input_channel(i));
         }
-        watcher.clock.set_windows(watch.pins.cols.len());
-        wire_ppi(&mut PpiChannels::writing(), &watch.watched, &watch.pins);
-        arm_wakes(&watch.watched);
-        Some(watch)
-    }
-}
+        watcher.clock.set_windows(pins.cols.len());
+        wire_ppi(&mut PpiChannels::writing(), &self.watched, &pins);
+        arm_wakes(&self.watched);
 
-/// Keys wired into the PPI loop. Dropping it stops the loop and gives all pins back to GPIO, also when
-/// the future waiting on it is cancelled.
-pub struct PpiWatch<'a, const ROW: usize, const COL: usize> {
-    watcher: &'a mut PpiWatcher<ROW, COL>,
-    /// The matrix's debounce state, which `wait` writes the sampled `changed_at` into.
-    keys: &'a mut KeyGrid<ROW, COL>,
-    watched: Vec<WatchedKey, MAX_WATCHED>,
-    pins: UsedPins,
-    /// Cleared once `stop` has undone the wiring.
-    running: bool,
-}
-
-impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
-    async fn wait(mut self) {
         // The first window starts now: its group is enabled and its output pin goes HIGH. If the clock
         // has to settle first, this first pulse runs longer, which a present key survives.
         pac::PPI.tasks_chg(0).en().write_value(1);
@@ -266,10 +256,9 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
             }
         });
         // Watched input pins pulse every cycle, so only the others can wait on the PORT event.
-        let watched_rows = &self.pins.rows;
         let mut rows = 0..ROW;
         let unwatched_row_rise = select_array(self.watcher.row_pins.each_mut().map(|row_pin| {
-            let watched = rows.next().is_some_and(|row| watched_rows.contains(&row));
+            let watched = rows.next().is_some_and(|row| pins.rows.contains(&row));
             async move {
                 if watched {
                     pending().await
@@ -302,23 +291,23 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
         self.stop();
         self.watcher
             .stats
-            .record_sleep(slept_at, wake, &self.watched, self.pins.cols.len());
+            .record_sleep(slept_at, wake, &self.watched, pins.cols.len());
 
         // Read the counters back.
-        self.watcher.scan(self.keys);
+        self.watcher.scan(keys);
         let now = Instant::now();
         for (counter, key) in COUNTERS.iter().zip(self.watched.iter()) {
             let (row, col) = (key.pos.row as usize, key.pos.col as usize);
             if key.pressed {
                 // A cycle is about 1 ms.
                 let absent = counter.absent_cycles();
-                self.keys[col][row].changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
+                keys[col][row].changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
             } else {
                 // A missed edge is a bounce, which restarts the press debounce, unless a key on an
                 // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
-                let masked = (0..COL).any(|col| self.keys[col][row].active && !self.pins.cols.contains(&col));
+                let masked = (0..COL).any(|col| keys[col][row].active && !pins.cols.contains(&col));
                 if counter.first_absence() && !masked {
-                    self.keys[col][row].changed_at = Some(now);
+                    keys[col][row].changed_at = Some(now);
                     self.watcher.stats.record_press_restart();
                 }
             }
@@ -408,7 +397,7 @@ impl PpiTask {
     }
 }
 
-/// Hands out PPI channels from 0. A counting allocator writes nothing, which tells `fits` how many
+/// Hands out PPI channels from 0. A counting allocator writes nothing, which tells `add` how many
 /// channels the same wiring takes, so wiring never runs out.
 struct PpiChannels {
     used: usize,

@@ -16,7 +16,7 @@ const SCAN_INTERVAL: Duration = Duration::from_micros(crate::MATRIX_SCAN_INTERVA
 
 /// The debounce state of one key.
 #[derive(Clone, Copy, Default)]
-pub struct KeyDebounce {
+pub struct KeyState {
     /// Reported pressed.
     pub pressed: bool,
     /// Read active at the last scan.
@@ -26,7 +26,7 @@ pub struct KeyDebounce {
     pub changed_at: Option<Instant>,
 }
 
-impl KeyDebounce {
+impl KeyState {
     /// A key that is active or reported pressed is debouncing or may start to.
     pub fn needs_watching(&self) -> bool {
         self.active || self.pressed
@@ -34,7 +34,7 @@ impl KeyDebounce {
 }
 
 /// The debounce state of every key, indexed `[col][row]`.
-pub type KeyGrid<const ROW: usize, const COL: usize> = [[KeyDebounce; ROW]; COL];
+pub type KeyGrid<const ROW: usize, const COL: usize> = [[KeyState; ROW]; COL];
 
 /// Hardware that keeps debouncing held keys while the CPU sleeps.
 pub trait KeyWatcher<const ROW: usize, const COL: usize> {
@@ -44,21 +44,24 @@ pub trait KeyWatcher<const ROW: usize, const COL: usize> {
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
 
-    /// Load the debounce state of every key that needs watching into the hardware and wire it to watch
-    /// them, or return `None` if the hardware can't watch them all at once. Dropping the watch undoes
-    /// the wiring.
-    fn get_watch<'a>(&'a mut self, keys: &'a mut KeyGrid<ROW, COL>) -> Option<Self::Watch<'a>>;
+    /// Start a watch without keys.
+    fn get_watch(&mut self) -> Self::Watch<'_>;
 
-    type Watch<'a>: Watch
+    type Watch<'a>: Watch<ROW, COL>
     where
         Self: 'a;
 }
 
-/// Keys wired into the hardware.
-pub trait Watch {
-    /// Sleep until a watched key may have changed or a new key is pressed. Then write what the hardware
-    /// sampled into the keys' `changed_at`.
-    async fn wait(self);
+/// Keys for the hardware to watch.
+pub trait Watch<const ROW: usize, const COL: usize> {
+    /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
+    /// the keys added so far.
+    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool;
+
+    /// Load the keys' debounce state into the hardware and sleep while it watches them, until a watched
+    /// key may have changed or a new key is pressed. Then scan into `keys` and write what the hardware
+    /// sampled into their `changed_at`. Dropping the future undoes the wiring.
+    async fn wait(self, keys: &mut KeyGrid<ROW, COL>);
 }
 
 /// How the matrix waits for the next change.
@@ -83,7 +86,7 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
     pub fn new(watcher: W) -> Self {
         Self {
             watcher,
-            keys: [[KeyDebounce::default(); ROW]; COL],
+            keys: [[KeyState::default(); ROW]; COL],
         }
     }
 
@@ -93,17 +96,17 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         let now = Instant::now();
         for col in 0..COL {
             for row in 0..ROW {
-                let pos = KeyPos {
-                    row: row as u8,
-                    col: col as u8,
-                };
-                // The watcher may have ended a debounce while the CPU slept, so the key changes before
-                // this reading counts. A reading that differs again starts a new debounce.
-                let key = self.keys[col][row];
-                if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
-                    self.report(pos, !key.pressed).await;
-                }
                 let key = &mut self.keys[col][row];
+                // The key has read differently from `pressed` since `changed_at`. Once that lasted
+                // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the watcher may
+                // have ended the debounce while the CPU slept, before this reading.
+                if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
+                    key.pressed = !key.pressed;
+                    key.changed_at = None;
+                    let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, key.pressed);
+                    publish_event_async(event).await;
+                }
+                // A reading that differs from the new state starts a new debounce.
                 if key.active == key.pressed {
                     key.changed_at = None;
                 } else {
@@ -113,24 +116,24 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         }
     }
 
-    /// Watch the keys, or poll if the watcher can't take them all.
-    fn choose_wait(&mut self) -> Wait<'_, W, W::Watch<'_>> {
-        if !self.keys.iter().flatten().any(KeyDebounce::needs_watching) {
-            return Wait::AnyKey(&mut self.watcher);
+    /// Watch the keys that need watching, or poll if the watcher can't take them all.
+    fn choose_wait<'w>(watcher: &'w mut W, keys: &KeyGrid<ROW, COL>) -> Wait<'w, W, W::Watch<'w>> {
+        if !keys.iter().flatten().any(KeyState::needs_watching) {
+            return Wait::AnyKey(watcher);
         }
-        match self.watcher.get_watch(&mut self.keys) {
-            Some(watch) => Wait::Watch(watch),
-            None => Wait::Poll,
+        let mut watch = watcher.get_watch();
+        for (col, keys_on_col) in keys.iter().enumerate() {
+            for (row, key) in keys_on_col.iter().enumerate() {
+                let pos = KeyPos {
+                    row: row as u8,
+                    col: col as u8,
+                };
+                if key.needs_watching() && !watch.add(pos, key) {
+                    return Wait::Poll;
+                }
+            }
         }
-    }
-
-    async fn report(&mut self, pos: KeyPos, pressed: bool) {
-        let (row, col) = (pos.row as usize, pos.col as usize);
-        let key = &mut self.keys[col][row];
-        key.pressed = pressed;
-        key.changed_at = None;
-        let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, pressed);
-        publish_event_async(event).await;
+        Wait::Watch(watch)
     }
 }
 
@@ -141,10 +144,10 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         loop {
             self.watcher.scan(&mut self.keys);
             self.debounce().await;
-            match self.choose_wait() {
+            match Self::choose_wait(&mut self.watcher, &self.keys) {
                 Wait::AnyKey(watcher) => watcher.wait_for_any_key().await,
                 Wait::Poll => Timer::after(SCAN_INTERVAL).await,
-                Wait::Watch(watch) => watch.wait().await,
+                Wait::Watch(watch) => watch.wait(&mut self.keys).await,
             }
         }
     }
