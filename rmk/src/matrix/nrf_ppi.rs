@@ -248,7 +248,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 .write(|w| w.set_bitmode(pac::timer::vals::Bitmode::_32bit));
             timer.cc(0).write_value(CONFIRMED_ABSENCE);
             timer.cc(1).write_value(FIRST_ABSENCE);
-            timer.tasks_start().write_value(1);
         }
         // Set the priority before enabling: MPSL owns priorities 0 and 1.
         fn enable<I: Interrupt>() {
@@ -537,6 +536,13 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Sleep until a watched key needs attention, an unwatched sense pin rises, or a press deadline passes.
     async fn sleep(&mut self, raw: &Grid<bool, ROW, COL>) -> Wake {
+        // Free slots don't stay started. SHUTDOWN, not STOP, because a stopped TIMER keeps drawing
+        // current (nRF52 anomaly 78).
+        for (timer, watch) in TIMERS.iter().zip(self.watches.0) {
+            if watch.is_none() {
+                timer.tasks_shutdown().write_value(1);
+            }
+        }
         if self.polling.is_some() {
             Timer::after(Duration::from_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US))).await;
             return Wake::Poll;
@@ -622,6 +628,8 @@ fn distinct_pins<const N: usize>(keys: impl IntoIterator<Item = (usize, usize)>)
 
 /// Start a new streak. The counter starts at 1, the value after a present cycle.
 fn reset_counter(timer: pac::timer::Timer) {
+    // COUNT only works on a started timer, and the slot may have been shut down.
+    timer.tasks_start().write_value(1);
     timer.tasks_clear().write_value(1);
     timer.tasks_count().write_value(1);
     timer.events_compare(0).write_value(0);
