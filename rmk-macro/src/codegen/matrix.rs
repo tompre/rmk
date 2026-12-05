@@ -207,8 +207,8 @@ pub(crate) fn expand_matrix_input_output_pins(
         let outputs = output_pins.iter().map(|pin| format_ident!("{pin}"));
         return quote! {
             let (mut row_pins, mut col_pins) = (
-                [#(::rmk::matrix::nrf_ppi::PpiInputPin::new(p.#inputs, Irqs)),*],
-                [#(::rmk::matrix::nrf_ppi::PpiOutputPin::new(p.#outputs)),*],
+                [#(::rmk::matrix::watched::nrf_ppi::PpiInputPin::new(p.#inputs, Irqs)),*],
+                [#(::rmk::matrix::watched::nrf_ppi::PpiOutputPin::new(p.#outputs)),*],
             );
         };
     }
@@ -254,15 +254,17 @@ pub(crate) fn expand_matrix_new(
 ) -> proc_macro2::TokenStream {
     if chip.series == ChipSeries::Nrf52 {
         quote! {
-            let mut matrix = ::rmk::matrix::nrf_ppi::PpiMatrix::<#rows, #cols, #row_offset, #col_offset>::new(
-                row_pins,
-                col_pins,
-                ::rmk::matrix::nrf_ppi::Peripherals {
-                    rtc: p.RTC2,
-                    timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
-                    egu: p.EGU1,
-                },
-                Irqs,
+            let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
+                ::rmk::matrix::watched::nrf_ppi::PpiWatcher::new(
+                    row_pins,
+                    col_pins,
+                    ::rmk::matrix::watched::nrf_ppi::Peripherals {
+                        rtc: p.RTC2,
+                        timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
+                        egu: p.EGU1,
+                    },
+                    Irqs,
+                ),
             );
         }
     } else {
