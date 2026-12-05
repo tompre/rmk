@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeyWatcher, MAX_WATCHED as MAX_KEYS, Watch, WatchedKey};
+use super::{KeyGrid, KeyWatcher, Watch};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -88,6 +88,15 @@ const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64)
 static WAKER: AtomicWaker = AtomicWaker::new();
 static WOKEN: AtomicBool = AtomicBool::new(false);
 
+/// A key the PPI loop watches, copied from the matrix's debounce state. Slot `i` is `watched[i]`.
+#[derive(Clone, Copy)]
+struct WatchedKey {
+    pos: KeyPos,
+    pressed: bool,
+    active: bool,
+    changed_at: Option<Instant>,
+}
+
 pub struct PpiWatcher<const ROW: usize, const COL: usize> {
     /// Held only to own the peripherals; the watcher reaches their registers through `pac`.
     _peripherals: Peripherals,
@@ -135,19 +144,17 @@ impl<const ROW: usize, const COL: usize> PpiWatcher<ROW, COL> {
 impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW, COL> {
     type Watch<'a> = PpiWatch<'a, ROW, COL>;
 
-    fn scan(&mut self) -> [[bool; ROW]; COL] {
-        let mut key_active = [[false; ROW]; COL];
-        for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
+    fn scan(&mut self, keys: &mut KeyGrid<ROW, COL>) {
+        for (col_pin, keys) in self.col_pins.iter_mut().zip(keys.iter_mut()) {
             // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
             cortex_m::asm::delay(64);
             // Reading a GPIO takes longer than an input pin needs to rise.
             col_pin.set_high();
-            for (row_pin, level) in self.row_pins.iter().zip(levels.iter_mut()) {
-                *level = row_pin.is_high();
+            for (row_pin, key) in self.row_pins.iter().zip(keys.iter_mut()) {
+                key.active = row_pin.is_high();
             }
             col_pin.set_low();
         }
-        key_active
     }
 
     async fn wait_for_any_key(&mut self) {
@@ -163,24 +170,40 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         }
     }
 
-    fn get_watch(&mut self, keys: Vec<WatchedKey, MAX_KEYS>) -> Option<PpiWatch<'_, ROW, COL>> {
-        if keys.len() > MAX_WATCHED {
-            return None;
+    fn get_watch<'a>(&'a mut self, keys: &'a mut KeyGrid<ROW, COL>) -> Option<PpiWatch<'a, ROW, COL>> {
+        let mut watched = Vec::new();
+        for (col, keys_on_col) in keys.iter().enumerate() {
+            for (row, key) in keys_on_col.iter().enumerate() {
+                if key.needs_watching() {
+                    let pos = KeyPos {
+                        row: row as u8,
+                        col: col as u8,
+                    };
+                    watched
+                        .push(WatchedKey {
+                            pos,
+                            pressed: key.pressed,
+                            active: key.active,
+                            changed_at: key.changed_at,
+                        })
+                        .ok()?;
+                }
+            }
         }
-        let pins = UsedPins::of(&keys);
+        let pins = UsedPins::of(&watched);
         let mut channels = PpiChannels::counting();
-        wire_ppi(&mut channels, &keys, &pins);
+        wire_ppi(&mut channels, &watched, &pins);
         if channels.used > FREE_PPI_CHANNELS {
             return None;
         }
 
         let now = Instant::now();
-        for (counter, key) in COUNTERS.iter().zip(keys.iter()) {
+        for (counter, key) in COUNTERS.iter().zip(watched.iter()) {
             // A release debounce continues where it left off; a press debounce starts at "present".
             let absent = key.changed_at.filter(|_| key.pressed).map_or(0, |at| (now - at).as_millis());
             counter.mark_absent_for(absent as u32);
         }
-        for counter in &COUNTERS[keys.len()..] {
+        for counter in &COUNTERS[watched.len()..] {
             counter.shutdown();
         }
 
@@ -188,6 +211,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         let watch = PpiWatch {
             watcher: self,
             keys,
+            watched,
             pins,
             running: true,
         };
@@ -205,8 +229,8 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
             watcher.row_pins[row].attach_gpiote(watch.pins.input_channel(i));
         }
         watcher.clock.set_windows(watch.pins.cols.len());
-        wire_ppi(&mut PpiChannels::writing(), &watch.keys, &watch.pins);
-        arm_wakes(&watch.keys);
+        wire_ppi(&mut PpiChannels::writing(), &watch.watched, &watch.pins);
+        arm_wakes(&watch.watched);
         Some(watch)
     }
 }
@@ -215,14 +239,16 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
 /// the future waiting on it is cancelled.
 pub struct PpiWatch<'a, const ROW: usize, const COL: usize> {
     watcher: &'a mut PpiWatcher<ROW, COL>,
-    keys: Vec<WatchedKey, MAX_KEYS>,
+    /// The matrix's debounce state, which `wait` writes the sampled `changed_at` into.
+    keys: &'a mut KeyGrid<ROW, COL>,
+    watched: Vec<WatchedKey, MAX_WATCHED>,
     pins: UsedPins,
     /// Cleared once `stop` has undone the wiring.
     running: bool,
 }
 
 impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
-    async fn wait(mut self) -> Vec<WatchedKey, MAX_KEYS> {
+    async fn wait(mut self) {
         // The first window starts now: its group is enabled and its output pin goes HIGH. If the clock
         // has to settle first, this first pulse runs longer, which a present key survives.
         pac::PPI.tasks_chg(0).en().write_value(1);
@@ -255,7 +281,7 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
         // The hardware sees bounces but can't time a steady press, so wake when the earliest press
         // debounce ends.
         let press_debounce_end = self
-            .keys
+            .watched
             .iter()
             .filter(|key| !key.pressed)
             .filter_map(|key| key.changed_at)
@@ -276,29 +302,28 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
         self.stop();
         self.watcher
             .stats
-            .record_sleep(slept_at, wake, &self.keys, self.pins.cols.len());
+            .record_sleep(slept_at, wake, &self.watched, self.pins.cols.len());
 
         // Read the counters back.
-        let key_active = self.watcher.scan();
+        self.watcher.scan(self.keys);
         let now = Instant::now();
-        for (counter, key) in COUNTERS.iter().zip(self.keys.iter_mut()) {
+        for (counter, key) in COUNTERS.iter().zip(self.watched.iter()) {
+            let (row, col) = (key.pos.row as usize, key.pos.col as usize);
             if key.pressed {
                 // A cycle is about 1 ms.
                 let absent = counter.absent_cycles();
-                key.changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
+                self.keys[col][row].changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
             } else {
                 // A missed edge is a bounce, which restarts the press debounce, unless a key on an
                 // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
-                let row = key.pos.row as usize;
-                let masked = (0..COL).any(|col| key_active[col][row] && !self.pins.cols.contains(&col));
+                let masked = (0..COL).any(|col| self.keys[col][row].active && !self.pins.cols.contains(&col));
                 if counter.first_absence() && !masked {
-                    key.changed_at = Some(now);
+                    self.keys[col][row].changed_at = Some(now);
                     self.watcher.stats.record_press_restart();
                 }
             }
         }
         self.watcher.stats.log_if_due();
-        core::mem::take(&mut self.keys)
     }
 }
 
