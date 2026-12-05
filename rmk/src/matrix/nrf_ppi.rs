@@ -103,11 +103,12 @@ pub struct PpiMatrix<const ROW: usize, const COL: usize, const ROW_OFFSET: usize
     /// Reported state of each key.
     key_states: Grid<KeyState, ROW, COL>,
     /// When each key started to read differently from its reported state, as in `DefaultDebouncer`.
-    /// The hardware keeps this in the counter instead while it debounces a release.
+    /// While the PPI loop runs, the counters carry this for the watched keys.
     changed_at: Grid<Option<Instant>, ROW, COL>,
-    watches: Watches,
-    /// Set while the keys to watch don't fit the hardware, so every key is debounced in software.
-    polling: bool,
+    /// Keys the last PPI loop watched, until their counters are read back.
+    wired: Watches,
+    /// Releases the counters confirmed, reported before anything else.
+    released: Vec<(usize, usize), MAX_WATCHED>,
     clock: WindowClock,
     stats: Stats,
 }
@@ -117,16 +118,20 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 {
     type Event = KeyboardEvent;
 
-    /// Each round reads every key in software, acts on what the hardware counted, and either returns a
-    /// debounced transition or starts the PPI loop and sleeps. Each step returns at most one
-    /// transition, because reporting one changes which keys are active for the next.
+    /// Each round reads back what the counters measured during the last sleep, scans every key, and
+    /// either returns one debounced transition or sleeps. Reporting a transition changes which keys
+    /// need watching, so the next round starts over with a fresh scan.
     async fn read_event(&mut self) -> KeyboardEvent {
         loop {
             let key_active = self.scan();
             let now = Instant::now();
-            let event = self
-                .update_watched(&key_active, now)
-                .or_else(|| self.watch_or_poll(&key_active, now));
+            self.read_back(&key_active, now);
+            // Counter samples are older than the scan, so a confirmed release wins over a pressed
+            // reading, which then debounces as a new press.
+            if let Some((row, col)) = self.released.pop() {
+                return self.report(row, col, false);
+            }
+            let event = self.debounce(&key_active, now);
             self.stats.log_if_due();
             if let Some(event) = event {
                 return event;
@@ -134,7 +139,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             let slept_at = Instant::now();
             let wake = self.sleep(&key_active).await;
             self.stats
-                .record_sleep(slept_at, wake, &self.watches, &key_active, &self.key_states);
+                .record_sleep(slept_at, wake, &self.wired, &key_active);
         }
     }
 }
@@ -171,9 +176,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             row_pins,
             col_pins,
             key_states: [[KeyState::new(); ROW]; COL],
-            watches: Watches::default(),
             changed_at: [[None; ROW]; COL],
-            polling: false,
+            wired: Watches::default(),
+            released: Vec::new(),
             clock: WindowClock::new(),
             stats: Stats::new(),
         }
@@ -195,112 +200,46 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         key_active
     }
 
-    /// Act on what the hardware counted for each watched key, and on its level in the new scan.
-    /// Returns at most one transition; the caller runs again for the next one.
-    fn update_watched(&mut self, key_active: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
-        // The watches the hardware ran with. The loop updates `self.watches`.
-        let wired = self.watches;
+    /// Move what the counters measured for the watched keys into `changed_at` and `released`.
+    fn read_back(&mut self, key_active: &Grid<bool, ROW, COL>, now: Instant) {
+        let wired = core::mem::take(&mut self.wired);
         for (slot, watch) in wired.iter() {
             let counter = COUNTERS[slot];
-            let pressed = key_active[watch.col][watch.row];
-            match watch.state {
-                // A confirmed release wins over a pressed reading, which then debounces as a new press.
-                WatchState::Pressed if counter.confirmed_absence() => {
-                    self.watches.slots[slot] = None;
-                    self.stats.record_release(slot, now);
-                    return Some(self.report(watch.row, watch.col, false));
+            let changed_at = &mut self.changed_at[watch.col][watch.row];
+            if watch.pressed {
+                if counter.confirmed_absence() {
+                    self.released.push((watch.row, watch.col)).ok();
                 }
-                // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
-                WatchState::Pressed if pressed => {
-                    counter.mark_present();
-                    self.stats.record_present(slot);
-                }
-                WatchState::Pressed => {}
-                WatchState::Debouncing if pressed => {
-                    let changed_at = &mut self.changed_at[watch.col][watch.row];
-                    // A missed edge is a bounce, which restarts the debounce, unless a key on an
-                    // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
-                    let masked = (0..COL).any(|col| key_active[col][watch.row] && !wired.has_col(col));
-                    if counter.first_absence() && !masked {
-                        *changed_at = Some(now);
-                        self.stats.record_press_restart();
-                    }
-                    counter.mark_present();
-                    if changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
-                        self.watches.slots[slot] = Some(Watch {
-                            state: WatchState::Pressed,
-                            ..watch
-                        });
-                        return Some(self.report(watch.row, watch.col, true));
-                    }
-                }
-                // One released sample restarts the press debounce, as in `DefaultDebouncer`.
-                WatchState::Debouncing => {
-                    self.watches.slots[slot] = None;
-                    self.changed_at[watch.col][watch.row] = None;
-                    self.stats.record_short_tap();
+                // A cycle is about 1 ms.
+                let absent = counter.absent_cycles();
+                *changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
+            } else {
+                // A missed edge is a bounce, which restarts the debounce, unless a key on an
+                // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
+                let masked = (0..COL).any(|col| key_active[col][watch.row] && !wired.has_col(col));
+                if counter.first_absence() && !masked {
+                    *changed_at = Some(now);
+                    self.stats.record_press_restart();
                 }
             }
         }
-        None
     }
 
-    /// Watch every key that is active or reported pressed, or debounce all keys in software if they
-    /// don't fit the hardware. Returns at most one transition, and only while polling.
-    fn watch_or_poll(&mut self, key_active: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
-        let keys_to_watch: Vec<(usize, usize), { MAX_WATCHED + 1 }> = (0..COL)
-            .flat_map(|col| (0..ROW).map(move |row| (row, col)))
-            .filter(|&(row, col)| key_active[col][row] || self.key_states[col][row].pressed)
-            .take(MAX_WATCHED + 1)
-            .collect();
-
-        if keys_to_watch.len() > MAX_WATCHED || ppi_channels_needed(&keys_to_watch) > FREE_PPI_CHANNELS {
-            if !self.polling {
-                self.polling = true;
-                self.stats.record_polling_entry();
-                // Take over how long each releasing key has been absent. A cycle is about 1 ms.
-                for (slot, watch) in self.watches.iter() {
-                    let absent = COUNTERS[slot].absent_cycles();
-                    if watch.state == WatchState::Pressed && absent > 0 {
-                        self.changed_at[watch.col][watch.row] = Some(now - Duration::from_millis(absent.into()));
+    /// Debounce every key on its new reading, like `DefaultDebouncer`: a key changes once it has read
+    /// differently from its reported state for `DEBOUNCE_TIME`. Returns at most one transition.
+    fn debounce(&mut self, key_active: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
+        for col in 0..COL {
+            for row in 0..ROW {
+                let active = key_active[col][row];
+                let changed_at = &mut self.changed_at[col][row];
+                if active == self.key_states[col][row].pressed {
+                    if changed_at.take().is_some() && !active {
+                        self.stats.record_short_tap();
                     }
-                }
-                self.watches = Watches::default();
-            }
-            for col in 0..COL {
-                for row in 0..ROW {
-                    let active = key_active[col][row];
-                    let changed_at = &mut self.changed_at[col][row];
-                    if active == self.key_states[col][row].pressed {
-                        *changed_at = None;
-                    } else if now - *changed_at.get_or_insert(now) >= DEBOUNCE_TIME {
-                        return Some(self.report(row, col, active));
-                    }
+                } else if now - *changed_at.get_or_insert(now) >= DEBOUNCE_TIME {
+                    return Some(self.report(row, col, active));
                 }
             }
-            return None;
-        }
-
-        self.polling = false;
-        for &(row, col) in &keys_to_watch {
-            if self.watches.contains(row, col) {
-                continue;
-            }
-            // Watches are a subset of the at most `MAX_WATCHED` keys to watch, so a slot is free.
-            let slot = self.watches.slots.iter().position(Option::is_none)?;
-            self.stats.record_present(slot);
-            let state = if self.key_states[col][row].pressed {
-                // Hand a release that polling started to the counter.
-                let releasing_since = self.changed_at[col][row].take().filter(|_| !key_active[col][row]);
-                let absent = releasing_since.map_or(0, |at| (now - at).as_millis());
-                COUNTERS[slot].mark_absent_for(absent as u32);
-                WatchState::Pressed
-            } else {
-                COUNTERS[slot].mark_present();
-                self.changed_at[col][row].get_or_insert(now);
-                WatchState::Debouncing
-            };
-            self.watches.slots[slot] = Some(Watch { row, col, state });
         }
         None
     }
@@ -312,20 +251,35 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, pressed)
     }
 
-    /// Sleep until a watched key needs attention, an unwatched input pin rises, or a press deadline passes.
+    /// Sleep until a key may need debouncing. Watch the keys that are active or reported pressed in
+    /// hardware if they fit, else poll every key in software.
     async fn sleep(&mut self, key_active: &Grid<bool, ROW, COL>) -> Wake {
-        for (counter, watch) in COUNTERS.iter().zip(self.watches.slots) {
-            if watch.is_none() {
-                counter.shutdown();
+        let keys_to_watch: Vec<(usize, usize), { MAX_WATCHED + 1 }> = (0..COL)
+            .flat_map(|col| (0..ROW).map(move |row| (row, col)))
+            .filter(|&(row, col)| key_active[col][row] || self.key_states[col][row].pressed)
+            .take(MAX_WATCHED + 1)
+            .collect();
+        let fits = keys_to_watch.len() <= MAX_WATCHED && ppi_channels_needed(&keys_to_watch) <= FREE_PPI_CHANNELS;
+        if fits {
+            let now = Instant::now();
+            for (slot, &(row, col)) in keys_to_watch.iter().enumerate() {
+                let pressed = self.key_states[col][row].pressed;
+                // Load the release debounce so far, or start the press debounce at "present".
+                let absent = self.changed_at[col][row].filter(|_| pressed).map_or(0, |at| (now - at).as_millis());
+                COUNTERS[slot].mark_absent_for(absent as u32);
+                self.wired.keys.push(Watch { row, col, pressed }).ok();
             }
         }
-        if self.polling {
-            Timer::after(Duration::from_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US))).await;
-            return Wake::Poll;
+        for counter in &COUNTERS[self.wired.keys.len()..] {
+            counter.shutdown();
         }
-        if self.watches.iter().next().is_none() {
+        if keys_to_watch.is_empty() {
             self.wait_for_key().await;
             return Wake::Idle;
+        }
+        if !fits {
+            Timer::after(Duration::from_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US))).await;
+            return Wake::Poll;
         }
 
         // Stops the PPI loop when this function returns or is cancelled.
@@ -334,7 +288,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             &self.row_pins,
             &mut self.clock,
             &mut self.stats,
-            &self.watches,
+            &self.wired,
             key_active,
         )
         .await;
@@ -348,10 +302,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             }
         });
         // Watched input pins pulse every cycle, so only unwatched ones can wait on the PORT event.
-        let watches = self.watches;
+        let wired = &self.wired;
         let mut rows = 0..ROW;
         let unsensed_rise = select_array(self.row_pins.each_mut().map(|row_pin| {
-            let sensed = rows.next().is_some_and(|row| watches.has_row(row));
+            let sensed = rows.next().is_some_and(|row| wired.has_row(row));
             async move {
                 if sensed {
                     pending().await
@@ -360,9 +314,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 }
             }
         }));
-        let deadline = watches
+        let deadline = wired
             .iter()
-            .filter(|(_, w)| w.state == WatchState::Debouncing)
+            .filter(|(_, w)| !w.pressed)
             .filter_map(|(_, w)| self.changed_at[w.col][w.row])
             .min()
             .map(|at| at + DEBOUNCE_TIME);
@@ -405,46 +359,31 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum WatchState {
-    /// Active but not reported yet. The press is reported `DEBOUNCE_TIME` after `changed_at` unless the
-    /// key reads released first.
-    Debouncing,
-    /// Reported pressed.
-    Pressed,
-}
-
+/// A key the PPI loop watches, and whether it was reported pressed when the loop started.
 #[derive(Clone, Copy)]
 struct Watch {
     row: usize,
     col: usize,
-    state: WatchState,
+    pressed: bool,
 }
 
-/// Keys the hardware debounces. The key in slot `i` counts in `COUNTERS[i]`.
-#[derive(Clone, Copy, Default)]
+/// Keys the PPI loop watches. The key in slot `i` counts in `COUNTERS[i]`.
+#[derive(Default)]
 struct Watches {
-    slots: [Option<Watch>; MAX_WATCHED],
+    keys: Vec<Watch, MAX_WATCHED>,
 }
 
 impl Watches {
     fn iter(&self) -> impl Iterator<Item = (usize, Watch)> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, w)| Some((slot, (*w)?)))
-    }
-
-    fn contains(&self, row: usize, col: usize) -> bool {
-        self.iter().any(|(_, w)| (w.row, w.col) == (row, col))
+        self.keys.iter().copied().enumerate()
     }
 
     fn has_col(&self, col: usize) -> bool {
-        self.iter().any(|(_, w)| w.col == col)
+        self.keys.iter().any(|w| w.col == col)
     }
 
     fn has_row(&self, row: usize) -> bool {
-        self.iter().any(|(_, w)| w.row == row)
+        self.keys.iter().any(|w| w.row == row)
     }
 }
 
@@ -643,7 +582,7 @@ fn arm_wakes<const ROW: usize, const COL: usize>(watches: &Watches, key_active: 
     egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
     egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
     for (slot, watch) in watches.iter() {
-        COUNTERS[slot].arm(key_active[watch.col][watch.row], watch.state == WatchState::Pressed);
+        COUNTERS[slot].arm(key_active[watch.col][watch.row], watch.pressed);
     }
 }
 
@@ -665,12 +604,8 @@ impl Counter {
         timer.cc(TIMER_CC_FIRST_ABSENCE).write_value(FIRST_ABSENCE);
     }
 
-    /// Start a new streak at 1, the value after a present cycle.
-    fn mark_present(self) {
-        self.mark_absent_for(0);
-    }
-
-    /// Set the count as if the key had been absent for `cycles` cycles since it was last present.
+    /// Set the count as if the key had been absent for `cycles` cycles since it was last present. 0 starts
+    /// at 1, the value after a present cycle.
     fn mark_absent_for(self, cycles: u32) {
         let timer = self.0;
         // COUNT only works on a started timer, and the counter may have been shut down.
