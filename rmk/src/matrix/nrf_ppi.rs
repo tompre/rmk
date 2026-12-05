@@ -319,7 +319,6 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 
     /// Wire RTC2, GPIOTE and PPI for the watched keys and start the scan.
     fn start_hardware(&mut self, raw: &[[bool; ROW]; COL]) {
-        while Instant::now() < self.rtc_stopped_at + RTC_TASK_DELAY {}
         let watched = || {
             self.watches
                 .iter()
@@ -491,6 +490,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             return;
         }
 
+        Timer::at(self.rtc_stopped_at + RTC_TASK_DELAY).await;
         self.start_hardware(raw);
         let deadline = self.watches.iter().flatten().filter_map(|w| w.press_deadline).min();
         let woken = poll_fn(|cx| {
