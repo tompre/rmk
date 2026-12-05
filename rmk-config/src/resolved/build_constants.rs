@@ -62,6 +62,7 @@ pub struct BuildConstants {
     pub ble_use_2m_phy: bool,
     pub ble_profile_name_suffix: bool,
     pub split_central_sleep_timeout_seconds: u32,
+    pub off_timeout_seconds: u32,
     pub max_auto_mouse_layers: usize,
     /// Rynk RX/TX buffer size (bytes).
     pub rynk_buffer_size: usize,
@@ -352,6 +353,7 @@ impl crate::KeyboardTomlConfig {
             ble_use_2m_phy: ble.use_2m_phy,
             ble_profile_name_suffix,
             split_central_sleep_timeout_seconds: rmk.split_central_sleep_timeout_seconds,
+            off_timeout_seconds: rmk.off_timeout_seconds,
             max_auto_mouse_layers,
             rynk_buffer_size: rmk.rynk_buffer_size,
             dongle_pairing_window_secs: rmk.dongle_pairing_window_secs,
@@ -766,9 +768,10 @@ mod tests {
 
     #[test]
     fn ble_reserves_its_sleep_state_waits() {
-        // The wait after an advertising timeout and the battery notification
-        // task of the one host link subscribe to SleepStateEvent on top of every
-        // other subscriber. Without reserved slots they panic instead of waiting.
+        // The BLE connection loop of a keyboard or split peripheral, and the
+        // battery notification task of the one host link, subscribe to
+        // SleepStateEvent on top of every other subscriber. Without reserved
+        // slots they panic instead of waiting.
         let base = parse("").build_constants(&[]).unwrap();
         let ble = parse("").build_constants(&["_ble"]).unwrap();
 

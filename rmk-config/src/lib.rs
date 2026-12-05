@@ -332,6 +332,8 @@ pub(crate) struct RmkConstantsConfig {
     pub num_ble_profiles: usize,
     /// Unibody/split central sleep timeout in seconds, independent of transport (0 = disabled).
     pub split_central_sleep_timeout_seconds: u32,
+    /// Radio-off deep sleep timeout in seconds when USB is unplugged (0 = disabled).
+    pub off_timeout_seconds: u32,
     /// Maximum number of auto mouse layer entries; auto-derived from `[[behavior.auto_mouse_layer]]` if unset.
     pub max_auto_mouse_layers: Option<usize>,
     /// Exact RAM of each Rynk RX/TX frame buffer (bytes), payload capacity and bulk counts derive from it.
@@ -457,6 +459,7 @@ impl Default for RmkConstantsConfig {
             num_split_peripherals: 0,
             num_ble_profiles: 3,
             split_central_sleep_timeout_seconds: 0,
+            off_timeout_seconds: 0,
             max_auto_mouse_layers: None,
             rynk_buffer_size: 488,
             dongle_pairing_window_secs: 30,
