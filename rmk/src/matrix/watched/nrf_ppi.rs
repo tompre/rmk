@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeyWatcher, Watch, WatchedKey};
+use super::{KeyWatcher, MAX_WATCHED as MAX_KEYS, Watch, WatchedKey};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -163,13 +163,13 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
         }
     }
 
-    fn try_watch<'a>(&'a mut self, keys: &'a mut [WatchedKey]) -> Option<PpiWatch<'a, ROW, COL>> {
+    fn get_watch(&mut self, keys: Vec<WatchedKey, MAX_KEYS>) -> Option<PpiWatch<'_, ROW, COL>> {
         if keys.len() > MAX_WATCHED {
             return None;
         }
-        let pins = UsedPins::of(keys);
+        let pins = UsedPins::of(&keys);
         let mut channels = PpiChannels::counting();
-        wire_ppi(&mut channels, keys, &pins);
+        wire_ppi(&mut channels, &keys, &pins);
         if channels.used > FREE_PPI_CHANNELS {
             return None;
         }
@@ -205,8 +205,8 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
             watcher.row_pins[row].attach_gpiote(watch.pins.input_channel(i));
         }
         watcher.clock.set_windows(watch.pins.cols.len());
-        wire_ppi(&mut PpiChannels::writing(), watch.keys, &watch.pins);
-        arm_wakes(watch.keys);
+        wire_ppi(&mut PpiChannels::writing(), &watch.keys, &watch.pins);
+        arm_wakes(&watch.keys);
         Some(watch)
     }
 }
@@ -215,14 +215,14 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiWatcher<ROW
 /// the future waiting on it is cancelled.
 pub struct PpiWatch<'a, const ROW: usize, const COL: usize> {
     watcher: &'a mut PpiWatcher<ROW, COL>,
-    keys: &'a mut [WatchedKey],
+    keys: Vec<WatchedKey, MAX_KEYS>,
     pins: UsedPins,
     /// Cleared once `stop` has undone the wiring.
     running: bool,
 }
 
 impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
-    async fn wait(mut self) {
+    async fn wait(mut self) -> Vec<WatchedKey, MAX_KEYS> {
         // The first window starts now: its group is enabled and its output pin goes HIGH. If the clock
         // has to settle first, this first pulse runs longer, which a present key survives.
         pac::PPI.tasks_chg(0).en().write_value(1);
@@ -276,7 +276,7 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
         self.stop();
         self.watcher
             .stats
-            .record_sleep(slept_at, wake, self.keys, self.pins.cols.len());
+            .record_sleep(slept_at, wake, &self.keys, self.pins.cols.len());
 
         // Read the counters back.
         let key_active = self.watcher.scan();
@@ -298,6 +298,7 @@ impl<const ROW: usize, const COL: usize> Watch for PpiWatch<'_, ROW, COL> {
             }
         }
         self.watcher.stats.log_if_due();
+        core::mem::take(&mut self.keys)
     }
 }
 

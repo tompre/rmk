@@ -14,7 +14,7 @@ use crate::event::{KeyPos, KeyboardEvent, publish_event_async};
 pub mod nrf_ppi;
 
 /// Most keys any watcher can watch at once. More keys are polled in software.
-const MAX_WATCHED: usize = 8;
+pub const MAX_WATCHED: usize = 8;
 const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64);
 const SCAN_INTERVAL: Duration = Duration::from_micros(crate::MATRIX_SCAN_INTERVAL_US as u64);
 
@@ -40,7 +40,7 @@ pub trait KeyWatcher<const ROW: usize, const COL: usize> {
 
     /// Load the keys' debounce state into the hardware and wire it to watch them, or return `None` if
     /// the hardware can't watch them all at once. Dropping the watch undoes the wiring.
-    fn try_watch<'a>(&'a mut self, keys: &'a mut [WatchedKey]) -> Option<Self::Watch<'a>>;
+    fn get_watch(&mut self, keys: Vec<WatchedKey, MAX_WATCHED>) -> Option<Self::Watch<'_>>;
 
     type Watch<'a>: Watch
     where
@@ -49,19 +49,9 @@ pub trait KeyWatcher<const ROW: usize, const COL: usize> {
 
 /// Keys wired into the hardware.
 pub trait Watch {
-    /// Sleep until a watched key may have changed or a new key is pressed. Then write what the hardware
-    /// sampled back into the keys' `changed_at`.
-    async fn wait(self);
-}
-
-/// How the matrix waits for the next change.
-enum Wait {
-    /// No key is active or pressed: sleep until any key is pressed.
-    AnyKey,
-    /// Too many keys for any watcher: scan again after one scan interval.
-    Poll,
-    /// Let the watcher debounce these keys while the CPU sleeps, or poll if they don't fit it.
-    Watch(Vec<WatchedKey, MAX_WATCHED>),
+    /// Sleep until a watched key may have changed or a new key is pressed. Then return the keys with
+    /// what the hardware sampled written into their `changed_at`.
+    async fn wait(self) -> Vec<WatchedKey, MAX_WATCHED>;
 }
 
 pub struct WatchedMatrix<W, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
@@ -103,8 +93,10 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         }
     }
 
-    /// Watch every key that is active or reported pressed.
-    fn choose_wait(&self, key_active: &[[bool; ROW]; COL]) -> Wait {
+    /// Sleep until the next change: in the watcher with every key that is active or reported pressed,
+    /// until any key is pressed if there is none, or for one scan interval if the watcher can't take
+    /// them all. Returns the keys the watcher sampled.
+    async fn wait(&mut self, key_active: &[[bool; ROW]; COL]) -> Option<Vec<WatchedKey, MAX_WATCHED>> {
         let mut keys = Vec::new();
         for col in 0..COL {
             for row in 0..ROW {
@@ -123,11 +115,22 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
                     changed_at: self.changed_at[col][row],
                 };
                 if keys.push(key).is_err() {
-                    return Wait::Poll;
+                    Timer::after(SCAN_INTERVAL).await;
+                    return None;
                 }
             }
         }
-        if keys.is_empty() { Wait::AnyKey } else { Wait::Watch(keys) }
+        if keys.is_empty() {
+            self.watcher.wait_for_any_key().await;
+            return None;
+        }
+        match self.watcher.get_watch(keys) {
+            Some(watch) => Some(watch.wait().await),
+            None => {
+                Timer::after(SCAN_INTERVAL).await;
+                None
+            }
+        }
     }
 
     /// Take over what the watcher sampled for `keys`.
@@ -160,17 +163,8 @@ impl<W: KeyWatcher<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFS
         loop {
             let key_active = self.watcher.scan();
             self.debounce(&key_active).await;
-            match self.choose_wait(&key_active) {
-                Wait::AnyKey => self.watcher.wait_for_any_key().await,
-                Wait::Poll => Timer::after(SCAN_INTERVAL).await,
-                Wait::Watch(mut keys) => {
-                    let Some(watch) = self.watcher.try_watch(&mut keys) else {
-                        Timer::after(SCAN_INTERVAL).await;
-                        continue;
-                    };
-                    watch.wait().await;
-                    self.take_over(&keys).await;
-                }
+            if let Some(keys) = self.wait(&key_active).await {
+                self.take_over(&keys).await;
             }
         }
     }
