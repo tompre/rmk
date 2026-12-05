@@ -376,23 +376,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         let gpiote = pac::GPIOTE;
         let row_channel = |i: usize| driven_cols.len() + i;
         for (ch, &col) in driven_cols.iter().enumerate() {
-            let id = self.cols[col].id;
-            gpiote.config(ch).write(|w| {
-                w.set_mode(GpioteMode::Task);
-                w.set_psel(id % 32);
-                w.set_port(id >= 32);
-                w.set_polarity(Polarity::None);
-                w.set_outinit(Outinit::Low);
-            });
+            self.cols[col].attach_gpiote(ch);
         }
         for (i, &row) in sensed_rows.iter().enumerate() {
-            let id = self.rows[row].id;
-            gpiote.config(row_channel(i)).write(|w| {
-                w.set_mode(GpioteMode::Event);
-                w.set_psel(id % 32);
-                w.set_port(id >= 32);
-                w.set_polarity(Polarity::LoToHi);
-            });
+            self.rows[row].attach_gpiote(row_channel(i));
         }
 
         // A PPI-triggered RTC CLEAR lands one tick late, so a window of `CC + 1` ticks keeps the cycle
@@ -682,7 +669,7 @@ macro_rules! impl_wake_interrupt {
 }
 impl_wake_interrupt!(TIMER1 => TIMER1, TIMER2 => TIMER2, TIMER3 => TIMER3, TIMER4 => TIMER4, EGU1_SWI1 => EGU1);
 
-/// Matrix input pin together with the pin number GPIOTE needs.
+/// Matrix input pin, with the pin number GPIOTE needs.
 pub struct SensePin {
     pin: Input<'static, Async>,
     id: u8,
@@ -703,9 +690,19 @@ impl SensePin {
     pub fn is_high(&self) -> bool {
         self.pin.is_high()
     }
+
+    /// Hand the pin to GPIOTE channel `ch`, which raises its IN event on a rising edge.
+    fn attach_gpiote(&self, ch: usize) {
+        pac::GPIOTE.config(ch).write(|w| {
+            w.set_mode(GpioteMode::Event);
+            w.set_psel(self.id % 32);
+            w.set_port(self.id >= 32);
+            w.set_polarity(Polarity::LoToHi);
+        });
+    }
 }
 
-/// Matrix output pin together with the pin number GPIOTE needs.
+/// Matrix output pin, with the pin number GPIOTE needs.
 pub struct DrivePin {
     pin: Output<'static>,
     id: u8,
@@ -726,6 +723,17 @@ impl DrivePin {
 
     pub fn set_low(&mut self) {
         self.pin.set_low();
+    }
+
+    /// Hand the pin to GPIOTE channel `ch`, starting LOW, so PPI can drive it with SET and CLR.
+    fn attach_gpiote(&self, ch: usize) {
+        pac::GPIOTE.config(ch).write(|w| {
+            w.set_mode(GpioteMode::Task);
+            w.set_psel(self.id % 32);
+            w.set_port(self.id >= 32);
+            w.set_polarity(Polarity::None);
+            w.set_outinit(Outinit::Low);
+        });
     }
 }
 
