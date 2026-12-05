@@ -101,6 +101,6 @@ A typical keystroke costs four wakes: PORT, press deadline, release start (first
 - **H1 is still unmeasured for this chain.** Scope the drive pins with 2 and 3 watched drives.
 - **Three distinct keys use polling.** Three keys on distinct drive and sense pins exceed the PPI budget, so the matrix falls back to software polling.
 - **Late detection while a key is releasing.** A new key that masks a releasing held key is found at its first edge if that edge lands in the held key's window. Otherwise it is found at the confirmed release, up to `debounce_time` late.
-- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix busy-waits until 62 µs after STOP before it restarts.
+- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix waits until 62 µs after STOP before it restarts.
 - **Early sample after each wake.** Each rewire starts with an immediate pulse on the first drive pin. A key releasing on that pin gets one extra sample per wake, which shortens its release debounce by up to one cycle per wake.
 - **Minimum debounce time.** `debounce_time` must be at least 2 ms.

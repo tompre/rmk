@@ -5,7 +5,7 @@ use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
 use super::{
-    CONFIRMED_ABSENCE, COUNTERS, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState, MAX_WATCHED, RTC_WINDOW_END, Watches,
+    CONFIRMED_ABSENCE, COUNTERS, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState, MAX_WATCHED, RTC_CC_WINDOW_END, Watches,
 };
 
 /// The matrix logs its stats at the first wake after this much time.
@@ -111,7 +111,7 @@ impl Stats {
     /// Run before stopping RTC2. A counter past CC1 means the scan stalled until the 24-bit wrap.
     pub(super) fn check_rtc(&mut self) {
         let rtc = pac::RTC2;
-        if rtc.counter().read().counter() > rtc.cc(RTC_WINDOW_END).read().compare() + 1 {
+        if rtc.counter().read().counter() > rtc.cc(RTC_CC_WINDOW_END).read().compare() + 1 {
             self.counts.rtc_overruns += 1;
             warn!("ppi: RTC2 counter ran past CC1");
         }
@@ -133,7 +133,7 @@ impl Stats {
 
         let bucket = match wake {
             Wake::Poll => STATS_BUCKETS - 1,
-            _ => (0..COL).filter(|&col| watches.drives(col)).count(),
+            _ => (0..COL).filter(|&col| watches.has_col(col)).count(),
         };
         counts.asleep[bucket] += now - slept_at;
         let down = raw

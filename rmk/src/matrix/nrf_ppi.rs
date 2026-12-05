@@ -3,7 +3,7 @@
 //! Terms used throughout:
 //! - **Drive pin**: a column output. **Sense pin**: a row input with a pull-down.
 //! - **Watched key**: a key that is down, so the hardware debounces it. Each watched key has a slot,
-//!   and slot `i` counts in `TIMERS[i]`.
+//!   and slot `i` counts in `COUNTERS[i]`.
 //! - **Cycle**: ~1 ms, one debounce sample per watched key. RTC2 splits it into one **window** per
 //!   watched drive pin. Each window starts with a short **pulse** on that drive pin.
 //! - A key is **present** in a cycle if its sense pin rises during its drive pin's pulse.
@@ -11,6 +11,10 @@
 //! The PPI routes each present key's sense edge to CLEAR on its TIMER, and each pulse end to COUNT.
 //! So a TIMER counts the cycles since the key was last present, and its compares wake the CPU on the
 //! first absence and on a confirmed release. See `PPI_MATRIX_CONCEPT.md` for the full design.
+//!
+//! The PPI channels limit which down keys fit: up to 4 keys on 1–2 drive pins, keys on 3 drive pins
+//! only if they use at most 2 sense pins, and 4 drive pins only if all keys share one sense pin. Other
+//! combinations fall back to software polling.
 //!
 //! The matrix owns RTC2, TIMER1–4 and EGU1 through [`Peripherals`]. It also uses GPIOTE channels 0–7, PPI
 //! channels 0–16 and PPI groups 0–3, which nothing else in RMK claims.
@@ -50,7 +54,8 @@ const COUNTERS: [Counter; 4] = [
 ];
 const MAX_WATCHED: usize = COUNTERS.len();
 
-/// Counter value after one cycle without a sense edge.
+/// Counter value after one cycle without a sense edge. A present cycle ends at 1 (CLEAR on the sense
+/// edge, then COUNT at pulse end), so `n` absent cycles read `n + 1`.
 const FIRST_ABSENCE: u32 = 2;
 /// Counter value after `DEBOUNCE_THRESHOLD` cycles without a sense edge: the release is confirmed.
 const CONFIRMED_ABSENCE: u32 = DEBOUNCE_THRESHOLD as u32 + 1;
@@ -59,16 +64,16 @@ const _: () = core::assert!(
     "the PPI matrix needs a debounce time of at least 2 ms"
 );
 /// TIMER compare channel that holds `CONFIRMED_ABSENCE`.
-const CC_CONFIRMED_ABSENCE: usize = 0;
+const TIMER_CC_CONFIRMED_ABSENCE: usize = 0;
 /// TIMER compare channel that holds `FIRST_ABSENCE`.
-const CC_FIRST_ABSENCE: usize = 1;
+const TIMER_CC_FIRST_ABSENCE: usize = 1;
 
 /// RTC2 ticks per cycle: 32 ticks of 30.5 µs.
 const CYCLE_TICKS: u32 = 32;
 /// RTC2 compare channel that ends the pulse, one tick into the window.
-const RTC_PULSE_END: usize = 0;
+const RTC_CC_PULSE_END: usize = 0;
 /// RTC2 compare channel that ends the window.
-const RTC_WINDOW_END: usize = 1;
+const RTC_CC_WINDOW_END: usize = 1;
 
 /// EGU1 event that hands the scan to the next drive pin.
 const EGU_NEXT_WINDOW: usize = 0;
@@ -76,8 +81,9 @@ const EGU_NEXT_WINDOW: usize = 0;
 const EGU_UNKNOWN_KEY: usize = 1;
 
 /// PPI channels 17–31 belong to MPSL and the SoftDevice Controller.
-const PPI_CHANNELS: usize = 17;
+const FREE_PPI_CHANNELS: usize = 17;
 const GPIOTE_CHANNELS: usize = 8;
+const PPI_GROUPS: usize = 4;
 const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64);
 
 static WAKER: AtomicWaker = AtomicWaker::new();
@@ -105,14 +111,15 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     type Event = KeyboardEvent;
 
     /// Each round reads every key in software, acts on what the hardware counted, and either returns a
-    /// debounced transition or starts the hardware scan and sleeps.
+    /// debounced transition or starts the hardware scan and sleeps. Each step returns at most one
+    /// transition, because reporting one changes which keys are active for the next.
     async fn read_event(&mut self) -> KeyboardEvent {
         loop {
-            let raw = self.scan();
+            let raw = self.read_levels();
             let now = Instant::now();
             let event = self
                 .update_watched(&raw, now)
-                .or_else(|| self.assign_down_keys(&raw, now));
+                .or_else(|| self.watch_or_poll(&raw, now));
             self.stats.log_if_due();
             if let Some(event) = event {
                 return event;
@@ -165,11 +172,12 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     }
 
     /// Read every key's raw level with the hardware stopped.
-    fn scan(&mut self) -> Grid<bool, ROW, COL> {
+    fn read_levels(&mut self) -> Grid<bool, ROW, COL> {
         let mut raw = [[false; ROW]; COL];
         for (col, levels) in self.cols.iter_mut().zip(raw.iter_mut()) {
             // Let the sense pins discharge through the pull-downs (< 1 µs) from the previous drive pin.
             cortex_m::asm::delay(64);
+            // Reading a GPIO takes longer than a sense pin needs to rise.
             col.set_high();
             for (row, level) in self.rows.iter().zip(levels.iter_mut()) {
                 *level = row.is_high();
@@ -182,10 +190,13 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
     /// Act on what the hardware counted for each watched key, and on its level in the new scan.
     /// Returns at most one transition; the caller runs again for the next one.
     fn update_watched(&mut self, raw: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
-        for (slot, watch) in self.watches.iter().collect::<Vec<_, MAX_WATCHED>>() {
+        // The watches the hardware ran with. The loop updates `self.watches`.
+        let wired = self.watches;
+        for (slot, watch) in wired.iter() {
             let counter = COUNTERS[slot];
             let pressed = raw[watch.col][watch.row];
             match watch.state {
+                // A confirmed release wins over a pressed reading, which then debounces as a new press.
                 KeyState::Held if counter.confirmed_absence() => {
                     self.watches.slots[slot] = None;
                     self.stats.record_release(slot, now);
@@ -193,30 +204,28 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 }
                 // A pressed sample restarts the release debounce, as in `DefaultDebouncer`.
                 KeyState::Held if pressed => {
-                    counter.restart();
+                    counter.mark_present();
                     self.stats.record_present(slot);
                 }
                 KeyState::Held => {}
                 KeyState::Pending { mut deadline } if pressed => {
                     // A missed edge is a bounce, which restarts the debounce, unless a key on an
                     // unwatched drive pin, which stays HIGH, holds the sense pin high and hides the edge.
-                    let masked = (0..COL).any(|col| raw[col][watch.row] && !self.watches.drives(col));
+                    let masked = (0..COL).any(|col| raw[col][watch.row] && !wired.has_col(col));
                     if counter.first_absence() && !masked {
                         deadline = now + DEBOUNCE_TIME;
                         self.stats.record_press_restart();
                     }
-                    counter.restart();
-                    if now >= deadline {
-                        self.watches.slots[slot] = Some(Watch {
-                            state: KeyState::Held,
-                            ..watch
-                        });
+                    counter.mark_present();
+                    let state = if now >= deadline {
+                        KeyState::Held
+                    } else {
+                        KeyState::Pending { deadline }
+                    };
+                    self.watches.slots[slot] = Some(Watch { state, ..watch });
+                    if state == KeyState::Held {
                         return Some(self.report(watch.row, watch.col, true));
                     }
-                    self.watches.slots[slot] = Some(Watch {
-                        state: KeyState::Pending { deadline },
-                        ..watch
-                    });
                 }
                 // One released sample restarts the press debounce, as in `DefaultDebouncer`.
                 KeyState::Pending { .. } => {
@@ -228,16 +237,16 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         None
     }
 
-    /// Watch every key that is down, or poll them all in software if they don't fit the hardware.
-    /// Returns a transition only while polling.
-    fn assign_down_keys(&mut self, raw: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
-        let down: Vec<(usize, usize), { MAX_WATCHED + 1 }> = (0..COL)
+    /// Watch every active key (reads pressed or is reported pressed), or poll them all in software if
+    /// they don't fit the hardware. Returns at most one transition, and only while polling.
+    fn watch_or_poll(&mut self, raw: &Grid<bool, ROW, COL>, now: Instant) -> Option<KeyboardEvent> {
+        let active: Vec<(usize, usize), { MAX_WATCHED + 1 }> = (0..COL)
             .flat_map(|col| (0..ROW).map(move |row| (row, col)))
             .filter(|&(row, col)| raw[col][row] || self.reported[col][row])
             .take(MAX_WATCHED + 1)
             .collect();
 
-        if down.len() > MAX_WATCHED || ppi_channels_needed(&down) > PPI_CHANNELS {
+        if active.len() > MAX_WATCHED || ppi_channels_needed(&active) > FREE_PPI_CHANNELS {
             self.watches = Watches::default();
             if self.polling.is_none() {
                 self.stats.record_polling_entry();
@@ -251,12 +260,13 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         }
 
         self.polling = None;
-        for &(row, col) in &down {
+        for &(row, col) in &active {
             if self.watches.contains(row, col) {
                 continue;
             }
+            // Watches are a subset of the at most `MAX_WATCHED` active keys, so a slot is free.
             let slot = self.watches.slots.iter().position(Option::is_none)?;
-            COUNTERS[slot].restart();
+            COUNTERS[slot].mark_present();
             self.stats.record_present(slot);
             let state = if self.reported[col][row] {
                 KeyState::Held
@@ -314,10 +324,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         // Watched sense pins pulse every cycle, so only unwatched ones can wait on the PORT event.
         let watches = self.watches;
         let mut rows = 0..ROW;
-        let new_press = select_array(self.rows.each_mut().map(|pin| {
-            let watched = rows.next().is_some_and(|row| watches.senses(row));
+        let unsensed_rise = select_array(self.rows.each_mut().map(|pin| {
+            let sensed = rows.next().is_some_and(|row| watches.has_row(row));
             async move {
-                if watched {
+                if sensed {
                     pending().await
                 } else {
                     pin.pin.wait_for_high().await
@@ -337,7 +347,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 None => pending().await,
             }
         };
-        match select3(interrupt, new_press, press_deadline).await {
+        match select3(interrupt, unsensed_rise, press_deadline).await {
             Either3::First(()) => Wake::Interrupt,
             Either3::Second(_) => Wake::Port,
             Either3::Third(()) => Wake::Deadline,
@@ -386,7 +396,7 @@ struct Watch {
     state: KeyState,
 }
 
-/// Keys the hardware debounces. The key in slot `i` counts in `TIMERS[i]`.
+/// Keys the hardware debounces. The key in slot `i` counts in `COUNTERS[i]`.
 #[derive(Clone, Copy, Default)]
 struct Watches {
     slots: [Option<Watch>; MAX_WATCHED],
@@ -404,11 +414,11 @@ impl Watches {
         self.iter().any(|(_, w)| (w.row, w.col) == (row, col))
     }
 
-    fn drives(&self, col: usize) -> bool {
+    fn has_col(&self, col: usize) -> bool {
         self.iter().any(|(_, w)| w.col == col)
     }
 
-    fn senses(&self, row: usize) -> bool {
+    fn has_row(&self, row: usize) -> bool {
         self.iter().any(|(_, w)| w.row == row)
     }
 }
@@ -422,8 +432,8 @@ struct Polling<const ROW: usize, const COL: usize> {
 }
 
 impl<const ROW: usize, const COL: usize> Polling<ROW, COL> {
-    /// Sample every key once and return the first key, as `(row, col)`, whose new level has lasted
-    /// `DEBOUNCE_THRESHOLD` samples.
+    /// Sample keys from `resume` on and return the first, as `(row, col)`, whose new level has lasted
+    /// `DEBOUNCE_THRESHOLD` samples. The next call continues after it.
     fn next_transition(
         &mut self,
         raw: &Grid<bool, ROW, COL>,
@@ -446,37 +456,6 @@ impl<const ROW: usize, const COL: usize> Polling<ROW, COL> {
         self.resume = 0;
         None
     }
-}
-
-/// PPI channels `start_hardware` wires for these keys: one for the window end, per driven column a
-/// pulse-end channel per two tasks and the group chain, and one per driven column and sensed row.
-fn ppi_channels_needed(keys: &[(usize, usize)]) -> usize {
-    let (driven_cols, sensed_rows) = distinct_pins::<{ MAX_WATCHED + 1 }>(keys.iter().copied());
-    let pulse_end: usize = driven_cols
-        .iter()
-        .map(|&col| (keys.iter().filter(|&&(_, c)| c == col).count() + 1).div_ceil(2))
-        .sum();
-    let chain = if driven_cols.len() == 1 {
-        1
-    } else {
-        2 * driven_cols.len()
-    };
-    1 + pulse_end + chain + driven_cols.len() * sensed_rows.len()
-}
-
-/// Distinct columns and rows of `(row, col)` keys, in first-seen order.
-fn distinct_pins<const N: usize>(keys: impl IntoIterator<Item = (usize, usize)>) -> (Vec<usize, N>, Vec<usize, N>) {
-    let mut cols = Vec::new();
-    let mut rows = Vec::new();
-    for (row, col) in keys {
-        if !cols.contains(&col) {
-            cols.push(col).ok();
-        }
-        if !rows.contains(&row) {
-            rows.push(row).ok();
-        }
-    }
-    (cols, rows)
 }
 
 /// The hardware scan while it runs. Dropping it stops the scan and gives all pins back to GPIO, also when
@@ -521,6 +500,7 @@ impl<'a, const COL: usize> RunningScan<'a, COL> {
         // The first window starts now: its group is enabled and its drive pin goes HIGH.
         pac::PPI.tasks_chg(0).en().write_value(1);
         pac::GPIOTE.tasks_set(0).write_value(1);
+        // If the clock has to settle first, this first pulse runs longer, which a present key survives.
         let waited = scan.clock.start().await;
         scan.stats.record_restart(waited);
         scan
@@ -532,8 +512,8 @@ impl<const COL: usize> Drop for RunningScan<'_, COL> {
         self.stats.check_rtc();
         self.clock.stop();
         let ppi = pac::PPI;
-        ppi.chenclr().write(|w| w.0 = (1 << PPI_CHANNELS) - 1);
-        for g in 0..MAX_WATCHED {
+        ppi.chenclr().write(|w| w.0 = (1 << FREE_PPI_CHANNELS) - 1);
+        for g in 0..PPI_GROUPS {
             ppi.chg(g).write(|w| w.0 = 0);
         }
         for ch in 0..GPIOTE_CHANNELS {
@@ -547,6 +527,37 @@ impl<const COL: usize> Drop for RunningScan<'_, COL> {
             col.set_low();
         }
     }
+}
+
+/// PPI channels `wire_ppi` uses for these keys: one for the window end, per driven column a
+/// pulse-end channel per two tasks and the group chain, and one per driven column and sensed row.
+fn ppi_channels_needed(keys: &[(usize, usize)]) -> usize {
+    let (driven_cols, sensed_rows) = distinct_pins::<{ MAX_WATCHED + 1 }>(keys.iter().copied());
+    let pulse_end: usize = driven_cols
+        .iter()
+        .map(|&col| (keys.iter().filter(|&&(_, c)| c == col).count() + 1).div_ceil(2))
+        .sum();
+    let chain = if driven_cols.len() == 1 {
+        1
+    } else {
+        2 * driven_cols.len()
+    };
+    1 + pulse_end + chain + driven_cols.len() * sensed_rows.len()
+}
+
+/// Distinct columns and rows of `(row, col)` keys, in first-seen order.
+fn distinct_pins<const N: usize>(keys: impl IntoIterator<Item = (usize, usize)>) -> (Vec<usize, N>, Vec<usize, N>) {
+    let mut cols = Vec::new();
+    let mut rows = Vec::new();
+    for (row, col) in keys {
+        if !cols.contains(&col) {
+            cols.push(col).ok();
+        }
+        if !rows.contains(&row) {
+            rows.push(row).ok();
+        }
+    }
+    (cols, rows)
 }
 
 /// Wire the scan for the watched keys. `driven_cols[g]` uses GPIOTE channel `g` and PPI group `g`, which
@@ -569,7 +580,7 @@ fn wire_ppi<const ROW: usize, const COL: usize>(
     // Connect `event` to one or two tasks on the next PPI channel, in `group` or always enabled.
     let mut wire = |event: u32, tasks: &[u32], group: Option<usize>| {
         let ch = next_channel;
-        assert!(ch < PPI_CHANNELS, "PPI matrix wiring would take MPSL's channels");
+        assert!(ch < FREE_PPI_CHANNELS, "PPI matrix wiring would take MPSL's channels");
         next_channel += 1;
         ppi.ch(ch).eep().write_value(event);
         ppi.ch(ch).tep().write_value(tasks[0]);
@@ -583,11 +594,11 @@ fn wire_ppi<const ROW: usize, const COL: usize>(
     // RTC compares are synchronised from the 32 kHz domain, so the group chain runs on an EGU event
     // instead.
     wire(
-        addr(rtc.events_compare(RTC_WINDOW_END)),
+        addr(rtc.events_compare(RTC_CC_WINDOW_END)),
         &[addr(egu.tasks_trigger(EGU_NEXT_WINDOW)), addr(rtc.tasks_clear())],
         None,
     );
-    let pulse_end = addr(rtc.events_compare(RTC_PULSE_END));
+    let pulse_end = addr(rtc.events_compare(RTC_CC_PULSE_END));
     let next_window = addr(egu.events_triggered(EGU_NEXT_WINDOW));
     for (g, &col) in driven_cols.iter().enumerate() {
         // A sense edge earlier in the window has already cleared the counter, so COUNT leaves it at 1 for
@@ -656,19 +667,19 @@ impl Counter {
         timer
             .bitmode()
             .write(|w| w.set_bitmode(pac::timer::vals::Bitmode::_32bit));
-        timer.cc(CC_CONFIRMED_ABSENCE).write_value(CONFIRMED_ABSENCE);
-        timer.cc(CC_FIRST_ABSENCE).write_value(FIRST_ABSENCE);
+        timer.cc(TIMER_CC_CONFIRMED_ABSENCE).write_value(CONFIRMED_ABSENCE);
+        timer.cc(TIMER_CC_FIRST_ABSENCE).write_value(FIRST_ABSENCE);
     }
 
     /// Start a new streak at 1, the value after a present cycle.
-    fn restart(self) {
+    fn mark_present(self) {
         let timer = self.0;
         // COUNT only works on a started timer, and the counter may have been shut down.
         timer.tasks_start().write_value(1);
         timer.tasks_clear().write_value(1);
         timer.tasks_count().write_value(1);
-        timer.events_compare(CC_CONFIRMED_ABSENCE).write_value(0);
-        timer.events_compare(CC_FIRST_ABSENCE).write_value(0);
+        timer.events_compare(TIMER_CC_CONFIRMED_ABSENCE).write_value(0);
+        timer.events_compare(TIMER_CC_FIRST_ABSENCE).write_value(0);
     }
 
     /// Power the counter down while no key uses it. A started TIMER draws current even in low-power
@@ -680,18 +691,18 @@ impl Counter {
 
     /// The key missed a cycle since the last restart.
     fn first_absence(self) -> bool {
-        self.0.events_compare(CC_FIRST_ABSENCE).read() != 0
+        self.0.events_compare(TIMER_CC_FIRST_ABSENCE).read() != 0
     }
 
     /// The key missed `DEBOUNCE_THRESHOLD` cycles in a row: its release is confirmed.
     fn confirmed_absence(self) -> bool {
-        self.0.events_compare(CC_CONFIRMED_ABSENCE).read() != 0
+        self.0.events_compare(TIMER_CC_CONFIRMED_ABSENCE).read() != 0
     }
 
-    fn arm(self, first_absence: bool, confirmed_absence: bool) {
+    fn arm(self, wake_on_first_absence: bool, wake_on_confirmed_absence: bool) {
         self.0.intenset().write(|w| {
-            w.set_compare(CC_FIRST_ABSENCE, first_absence);
-            w.set_compare(CC_CONFIRMED_ABSENCE, confirmed_absence);
+            w.set_compare(TIMER_CC_FIRST_ABSENCE, wake_on_first_absence);
+            w.set_compare(TIMER_CC_CONFIRMED_ABSENCE, wake_on_confirmed_absence);
         });
     }
 
@@ -715,16 +726,17 @@ struct ScanClock {
 }
 
 impl ScanClock {
+    /// Two RTC ticks, which covers the ~46 µs worst case.
     const TASK_DELAY: Duration = Duration::from_micros(62);
 
     fn new() -> Self {
         let rtc = pac::RTC2;
         rtc.prescaler().write(|w| w.set_prescaler(0));
-        rtc.cc(RTC_PULSE_END).write(|w| w.set_compare(1));
+        rtc.cc(RTC_CC_PULSE_END).write(|w| w.set_compare(1));
         // RTC events reach PPI only when routed.
         rtc.evtenset().write(|w| {
-            w.set_compare(RTC_PULSE_END, true);
-            w.set_compare(RTC_WINDOW_END, true);
+            w.set_compare(RTC_CC_PULSE_END, true);
+            w.set_compare(RTC_CC_WINDOW_END, true);
         });
         Self {
             stopped_at: Instant::MIN,
@@ -732,10 +744,10 @@ impl ScanClock {
     }
 
     /// Split each cycle into `count` windows. A PPI-triggered RTC CLEAR lands one tick late, so a window
-    /// of `CC + 1` ticks keeps the cycle at `CYCLE_TICKS`.
+    /// of `CC + 1` ticks keeps the cycle at about `CYCLE_TICKS` (30 ticks for 3 windows).
     fn set_windows(&self, count: usize) {
         let window_ticks = CYCLE_TICKS / count as u32;
-        pac::RTC2.cc(RTC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
+        pac::RTC2.cc(RTC_CC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
     }
 
     fn stop(&mut self) {
