@@ -48,31 +48,21 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
     /// Create a key watcher without keys.
     fn key_watcher(&mut self) -> Self::KeyWatcher<'_>;
 
-    type KeyWatcher<'a>: KeyWatcher<ROW, COL>
+    type KeyWatcher<'a>: KeyWatcher<'a>
     where
         Self: 'a;
 }
 
 /// Debounces the keys added to it in hardware while the CPU sleeps.
-pub trait KeyWatcher<const ROW: usize, const COL: usize> {
+pub trait KeyWatcher<'a> {
     /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
     /// the keys added so far.
-    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool;
+    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> bool;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
-    /// watched key may have changed or a new key is pressed. Then scan into `keys` and write what the hardware
-    /// sampled into their `changed_at`. Dropping the future undoes the wiring.
-    async fn watch(self, keys: &mut KeyGrid<ROW, COL>);
-}
-
-/// How the matrix waits for the next change.
-enum Wait<'a, D, T> {
-    /// No key needs watching: sleep in the driver until any key is pressed.
-    AnyKey(&'a mut D),
-    /// The keys don't fit the driver: scan again after one scan interval.
-    Poll,
-    /// The key watcher debounces the keys while the CPU sleeps.
-    WatchKeys(T),
+    /// watched key may have changed or a new key is pressed. Then write what the hardware sampled into
+    /// their `changed_at`. Dropping the future undoes the wiring.
+    async fn watch(self);
 }
 
 pub struct WatchedMatrix<D, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
@@ -117,24 +107,25 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         }
     }
 
-    /// Watch the keys that need watching, or poll if the driver can't take them all.
-    fn choose_wait<'w>(driver: &'w mut D, keys: &KeyGrid<ROW, COL>) -> Wait<'w, D, D::KeyWatcher<'w>> {
-        if !keys.iter().flatten().any(KeyState::needs_watching) {
-            return Wait::AnyKey(driver);
+    /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
+    /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
+    async fn wait(&mut self) {
+        if !self.keys.iter().flatten().any(KeyState::needs_watching) {
+            return self.driver.wait_for_any_key().await;
         }
-        let mut key_watcher = driver.key_watcher();
-        for (col, keys_on_col) in keys.iter().enumerate() {
-            for (row, key) in keys_on_col.iter().enumerate() {
+        let mut key_watcher = self.driver.key_watcher();
+        for (col, keys_on_col) in self.keys.iter_mut().enumerate() {
+            for (row, key) in keys_on_col.iter_mut().enumerate() {
                 let pos = KeyPos {
                     row: row as u8,
                     col: col as u8,
                 };
                 if key.needs_watching() && !key_watcher.add(pos, key) {
-                    return Wait::Poll;
+                    return Timer::after(SCAN_INTERVAL).await;
                 }
             }
         }
-        Wait::WatchKeys(key_watcher)
+        key_watcher.watch().await
     }
 }
 
@@ -145,11 +136,7 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         loop {
             self.driver.scan(&mut self.keys);
             self.debounce().await;
-            match Self::choose_wait(&mut self.driver, &self.keys) {
-                Wait::AnyKey(driver) => driver.wait_for_any_key().await,
-                Wait::Poll => Timer::after(SCAN_INTERVAL).await,
-                Wait::WatchKeys(key_watcher) => key_watcher.watch(&mut self.keys).await,
-            }
+            self.wait().await;
         }
     }
 }

@@ -87,13 +87,11 @@ const PPI_GROUPS: usize = 4;
 static WAKER: AtomicWaker = AtomicWaker::new();
 static WOKEN: AtomicBool = AtomicBool::new(false);
 
-/// A key the PPI loop watches, copied from the matrix's debounce state. Slot `i` is `slots[i]`.
-#[derive(Clone, Copy)]
-struct Slot {
+/// A key the PPI loop watches, with the matrix's debounce state that `watch` writes back into. Slot `i`
+/// is `slots[i]`.
+struct Slot<'a> {
     pos: KeyPos,
-    pressed: bool,
-    active: bool,
-    changed_at: Option<Instant>,
+    state: &'a mut KeyState,
 }
 
 pub struct PpiMatrixDriver<const ROW: usize, const COL: usize> {
@@ -182,20 +180,14 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
 /// to GPIO, also when the future waiting on it is cancelled.
 pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
     driver: &'a mut PpiMatrixDriver<ROW, COL>,
-    slots: Vec<Slot, MAX_SLOTS>,
+    slots: Vec<Slot<'a>, MAX_SLOTS>,
     /// Set while the PPI loop is wired, until `stop` undoes the wiring.
     wired: bool,
 }
 
-impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiKeyWatcher<'_, ROW, COL> {
-    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool {
-        let key = Slot {
-            pos,
-            pressed: key.pressed,
-            active: key.active,
-            changed_at: key.changed_at,
-        };
-        if self.slots.push(key).is_err() {
+impl<'a, const ROW: usize, const COL: usize> KeyWatcher<'a> for PpiKeyWatcher<'a, ROW, COL> {
+    fn add(&mut self, pos: KeyPos, state: &'a mut KeyState) -> bool {
+        if self.slots.push(Slot { pos, state }).is_err() {
             return false;
         }
         let mut channels = PpiChannels::dry_run();
@@ -207,11 +199,11 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiKeyWatcher<
         true
     }
 
-    async fn watch(mut self, keys: &mut KeyGrid<ROW, COL>) {
+    async fn watch(mut self) {
         let now = Instant::now();
         for (counter, key) in COUNTERS.iter().zip(self.slots.iter()) {
             // A release debounce continues where it left off; a press debounce starts at "present".
-            let absent = key.changed_at.filter(|_| key.pressed).map_or(0, |at| (now - at).as_millis());
+            let absent = key.state.changed_at.filter(|_| key.state.pressed).map_or(0, |at| (now - at).as_millis());
             counter.load_absent_cycles(absent as u32);
         }
         for counter in &COUNTERS[self.slots.len()..] {
@@ -271,8 +263,8 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiKeyWatcher<
         let press_debounce_end = self
             .slots
             .iter()
-            .filter(|key| !key.pressed)
-            .filter_map(|key| key.changed_at)
+            .filter(|key| !key.state.pressed)
+            .filter_map(|key| key.state.changed_at)
             .min()
             .map(|at| at + DEBOUNCE_TIME);
         let deadline = async {
@@ -292,24 +284,31 @@ impl<const ROW: usize, const COL: usize> KeyWatcher<ROW, COL> for PpiKeyWatcher<
             .stats
             .record_sleep(slept_at, wake, &self.slots, pins.outputs.len());
 
-        // Read the counters back.
-        self.driver.scan(keys);
+        // Read the counters back. With only the unwatched output pins HIGH, an input pin that reads high
+        // is held by an unwatched key, which hides the edges of the watched keys on it.
+        for (col, pin) in self.driver.col_pins.iter_mut().enumerate() {
+            if !pins.outputs.contains(&col) {
+                pin.set_high();
+            }
+        }
         let now = Instant::now();
-        for (counter, key) in COUNTERS.iter().zip(self.slots.iter()) {
-            let (row, col) = (key.pos.row as usize, key.pos.col as usize);
-            if key.pressed {
+        for (counter, key) in COUNTERS.iter().zip(self.slots.iter_mut()) {
+            if key.state.pressed {
                 // A cycle is about 1 ms.
                 let absent = counter.absent_cycles();
-                keys[col][row].changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
+                key.state.changed_at = (absent > 0).then(|| now - Duration::from_millis(absent.into()));
             } else {
-                // A missed edge is a bounce, which restarts the press debounce, unless a key on an
-                // unwatched output pin, which stays HIGH, holds the input pin high and hides the edge.
-                let masked = (0..COL).any(|col| keys[col][row].active && !pins.outputs.contains(&col));
+                // A missed edge is a bounce, which restarts the press debounce, unless the input pin is
+                // masked.
+                let masked = self.driver.row_pins[usize::from(key.pos.row)].is_high();
                 if counter.hit_first_absence() && !masked {
-                    keys[col][row].changed_at = Some(now);
+                    key.state.changed_at = Some(now);
                     self.driver.stats.record_press_restart();
                 }
             }
+        }
+        for pin in self.driver.col_pins.iter_mut() {
+            pin.set_low();
         }
         self.driver.stats.log_if_due();
     }
@@ -485,7 +484,7 @@ fn wire_ppi(channels: &mut PpiChannels, slots: &[Slot], pins: &SlotPins) {
             };
             let key = COUNTERS.iter().zip(slots).find(|(_, key)| key.pos == pos);
             let task = match key {
-                Some((counter, key)) if key.active => counter.clear_task(),
+                Some((counter, key)) if key.state.active => counter.clear_task(),
                 _ => wake_on_unknown_key,
             };
             channels.connect(edge, &[task], group);
@@ -502,7 +501,7 @@ fn enable_wake_interrupts(slots: &[Slot]) {
     egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
     egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
     for (counter, key) in COUNTERS.iter().zip(slots) {
-        counter.arm(key.active, key.pressed);
+        counter.arm(key.state.active, key.state.pressed);
     }
 }
 
