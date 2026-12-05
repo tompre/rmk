@@ -4,7 +4,10 @@
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{CONFIRMED_ABSENCE, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState, MAX_WATCHED, TIMERS, Watches};
+use super::{
+    CC_CONFIRMED_ABSENCE, CC_FIRST_ABSENCE, CONFIRMED_ABSENCE, EGU_UNKNOWN_KEY, FIRST_ABSENCE, Grid, KeyState,
+    MAX_WATCHED, RTC_WINDOW_END, TIMERS, Watches, reached,
+};
 
 /// The matrix logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -111,7 +114,7 @@ impl Stats {
     /// Run before stopping RTC2. A counter past CC1 means the scan stalled until the 24-bit wrap.
     pub(super) fn check_rtc(&mut self) {
         let rtc = pac::RTC2;
-        if rtc.counter().read().counter() > rtc.cc(1).read().compare() + 1 {
+        if rtc.counter().read().counter() > rtc.cc(RTC_WINDOW_END).read().compare() + 1 {
             self.counts.rtc_overruns += 1;
             warn!("ppi: RTC2 counter ran past CC1");
         }
@@ -150,11 +153,10 @@ impl Stats {
             Wake::Port => counts.port_wakes += 1,
             Wake::Deadline => counts.deadline_wakes += 1,
             Wake::Interrupt => {
-                let compared = |slot: usize, cc: usize| TIMERS[slot].events_compare(cc).read() != 0;
                 // Only keys that read pressed have CC1 armed.
                 let mut first_absence = false;
                 for (slot, watch) in watches.iter() {
-                    if raw[watch.col][watch.row] && compared(slot, 1) {
+                    if raw[watch.col][watch.row] && reached(TIMERS[slot], CC_FIRST_ABSENCE) {
                         first_absence = true;
                         if watch.state == KeyState::Held {
                             self.absent_since[slot] = Some(now);
@@ -165,7 +167,7 @@ impl Stats {
                     counts.unknown_key_wakes += 1;
                 } else if watches
                     .iter()
-                    .any(|(slot, w)| w.state == KeyState::Held && compared(slot, 0))
+                    .any(|(slot, w)| w.state == KeyState::Held && reached(TIMERS[slot], CC_CONFIRMED_ABSENCE))
                 {
                     counts.release_wakes += 1;
                 } else if first_absence {
