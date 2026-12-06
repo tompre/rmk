@@ -2,7 +2,7 @@
 //! The driver samples the held keys in hardware and wakes the CPU only when a key may have changed,
 //! so the CPU doesn't wake every scan interval while keys are held.
 
-use core::ops::BitOr;
+use core::ops::{BitOr, Index, IndexMut};
 
 use embassy_time::Timer;
 
@@ -30,11 +30,6 @@ struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
 
 impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
-
-    fn contains(&self, pos: KeyPos) -> bool {
-        let (word, bit) = Self::locate(pos);
-        self.0[word] & bit != 0
-    }
 
     fn set(&mut self, pos: KeyPos, contained: bool) {
         let (word, bit) = Self::locate(pos);
@@ -65,10 +60,37 @@ impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
     }
 }
 
+impl<const ROW: usize, const WORDS: usize> Index<KeyPos> for KeySet<ROW, WORDS> {
+    type Output = bool;
+
+    /// Whether the set contains the key. A bit has no address, so the result points to a constant.
+    fn index(&self, pos: KeyPos) -> &bool {
+        let (word, bit) = Self::locate(pos);
+        if self.0[word] & bit != 0 { &true } else { &false }
+    }
+}
+
 impl<const ROW: usize, const WORDS: usize> BitOr for KeySet<ROW, WORDS> {
     type Output = Self;
     fn bitor(self, other: Self) -> Self {
         Self(core::array::from_fn(|i| self.0[i] | other.0[i]))
+    }
+}
+
+/// The milliseconds left until each debouncing key changes.
+struct Timers<const ROW: usize, const COL: usize>([[u8; ROW]; COL]);
+
+impl<const ROW: usize, const COL: usize> Index<KeyPos> for Timers<ROW, COL> {
+    type Output = u8;
+
+    fn index(&self, pos: KeyPos) -> &u8 {
+        &self.0[pos.col as usize][pos.row as usize]
+    }
+}
+
+impl<const ROW: usize, const COL: usize> IndexMut<KeyPos> for Timers<ROW, COL> {
+    fn index_mut(&mut self, pos: KeyPos) -> &mut u8 {
+        &mut self.0[pos.col as usize][pos.row as usize]
     }
 }
 
@@ -80,8 +102,7 @@ struct KeyStates<const ROW: usize, const COL: usize, const WORDS: usize> {
     /// The keys that read differently from their reported state. A key is reported pressed if it is in
     /// exactly one of `active` and `debouncing`.
     debouncing: KeySet<ROW, WORDS>,
-    /// The milliseconds left until each debouncing key changes, indexed `[col][row]`.
-    time_left: [[u8; ROW]; COL],
+    time_left: Timers<ROW, COL>,
 }
 
 impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL, WORDS> {
@@ -90,15 +111,15 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
         Self {
             active: KeySet::EMPTY,
             debouncing: KeySet::EMPTY,
-            time_left: [[0; ROW]; COL],
+            time_left: Timers([[0; ROW]; COL]),
         }
     };
 
     /// The keys that aren't released: they debounce or are held.
     fn needing_watch(&self) -> impl Iterator<Item = (KeyPos, WatchedKey)> + '_ {
         (self.active | self.debouncing).iter().map(|pos| {
-            let time_left = self.time_left[pos.col as usize][pos.row as usize];
-            let key = match (self.pressed(pos), self.debouncing.contains(pos)) {
+            let time_left = self.time_left[pos];
+            let key = match (self.pressed(pos), self.debouncing[pos]) {
                 (true, false) => WatchedKey::Held,
                 (true, true) => WatchedKey::Releasing(time_left),
                 (false, _) => WatchedKey::Pressing(time_left),
@@ -109,12 +130,12 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
 
     /// Debounce the key on a new reading. Returns whether it is pressed now if it changed.
     fn update(&mut self, pos: KeyPos, active: bool) -> Option<bool> {
-        let time_left = &mut self.time_left[pos.col as usize][pos.row as usize];
-        let debouncing = self.debouncing.contains(pos);
+        let time_left = &mut self.time_left[pos];
+        let debouncing = self.debouncing[pos];
         // A debounce ends once its time runs out, even if this reading went back: the key watcher may have
         // ended it while the CPU slept, before this reading.
         let changed = debouncing && *time_left == 0;
-        let pressed = (self.active.contains(pos) != debouncing) != changed;
+        let pressed = (self.active[pos] != debouncing) != changed;
         // A reading that differs from the reported state starts a debounce, unless one runs already; one
         // that matches ends it.
         if active != pressed && (!debouncing || changed) {
@@ -128,8 +149,7 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
     /// Count every debounce down by `ms`, stopping at zero.
     fn count_down(&mut self, ms: u8) {
         for pos in self.debouncing.iter() {
-            let time_left = &mut self.time_left[pos.col as usize][pos.row as usize];
-            *time_left = time_left.saturating_sub(ms);
+            self.time_left[pos] = self.time_left[pos].saturating_sub(ms);
         }
     }
 
@@ -140,12 +160,12 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
         self.debouncing.set(pos, time_left.is_some());
         self.active.set(pos, pressed != time_left.is_some());
         if let Some(ms) = time_left {
-            self.time_left[pos.col as usize][pos.row as usize] = ms;
+            self.time_left[pos] = ms;
         }
     }
 
     fn pressed(&self, pos: KeyPos) -> bool {
-        self.active.contains(pos) != self.debouncing.contains(pos)
+        self.active[pos] != self.debouncing[pos]
     }
 
     fn positions() -> impl Iterator<Item = KeyPos> {
