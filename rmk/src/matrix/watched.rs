@@ -23,16 +23,35 @@ const DEBOUNCE_MS: u8 = {
     DEBOUNCE_THRESHOLD as u8
 };
 
-/// A set of keys with one bit per key. Key `(row, col)` is bit `col * ROW + row`. `WORDS` must hold
-/// `ROW * COL` bits.
+/// A key as one number, `col * ROW + row`, so key state can live in bit sets and flat arrays. A byte is
+/// enough: no keyboard half has more than 256 keys.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct KeyIndex<const ROW: usize>(u8);
+
+impl<const ROW: usize> From<KeyIndex<ROW>> for KeyPos {
+    fn from(KeyIndex(index): KeyIndex<ROW>) -> Self {
+        KeyPos {
+            row: (index as usize % ROW) as u8,
+            col: (index as usize / ROW) as u8,
+        }
+    }
+}
+
+impl<const ROW: usize> From<KeyPos> for KeyIndex<ROW> {
+    fn from(pos: KeyPos) -> Self {
+        Self((pos.col as usize * ROW + pos.row as usize) as u8)
+    }
+}
+
+/// A set of keys with one bit per key: key `i` is bit `i`. `WORDS` must hold `ROW * COL` bits.
 #[derive(Clone, Copy)]
 struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
 
 impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
 
-    fn set(&mut self, pos: KeyPos, contained: bool) {
-        let (word, bit) = Self::locate(pos);
+    fn set(&mut self, key: KeyIndex<ROW>, contained: bool) {
+        let (word, bit) = Self::locate(key);
         if contained {
             self.0[word] |= bit;
         } else {
@@ -40,32 +59,27 @@ impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
         }
     }
 
-    fn iter(self) -> impl Iterator<Item = KeyPos> {
+    fn iter(self) -> impl Iterator<Item = KeyIndex<ROW>> {
         self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
             core::iter::from_fn(move || {
-                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                let bit = (bits != 0).then(|| bits.trailing_zeros())?;
                 bits &= bits - 1;
-                let key = word * u32::BITS as usize + bit;
-                Some(KeyPos {
-                    row: (key % ROW) as u8,
-                    col: (key / ROW) as u8,
-                })
+                Some(KeyIndex((word as u32 * u32::BITS + bit) as u8))
             })
         })
     }
 
-    fn locate(pos: KeyPos) -> (usize, u32) {
-        let key = pos.col as usize * ROW + pos.row as usize;
-        (key / u32::BITS as usize, 1 << (key % u32::BITS as usize))
+    fn locate(KeyIndex(index): KeyIndex<ROW>) -> (usize, u32) {
+        (index as usize / u32::BITS as usize, 1 << (index as u32 % u32::BITS))
     }
 }
 
-impl<const ROW: usize, const WORDS: usize> Index<KeyPos> for KeySet<ROW, WORDS> {
+impl<const ROW: usize, const WORDS: usize> Index<KeyIndex<ROW>> for KeySet<ROW, WORDS> {
     type Output = bool;
 
     /// Whether the set contains the key. A bit has no address, so the result points to a constant.
-    fn index(&self, pos: KeyPos) -> &bool {
-        let (word, bit) = Self::locate(pos);
+    fn index(&self, key: KeyIndex<ROW>) -> &bool {
+        let (word, bit) = Self::locate(key);
         if self.0[word] & bit != 0 { &true } else { &false }
     }
 }
@@ -77,20 +91,20 @@ impl<const ROW: usize, const WORDS: usize> BitOr for KeySet<ROW, WORDS> {
     }
 }
 
-/// The milliseconds left until each debouncing key changes.
+/// The milliseconds left until each debouncing key changes. `[col][row]` flattens to key `col * ROW + row`.
 struct Timers<const ROW: usize, const COL: usize>([[u8; ROW]; COL]);
 
-impl<const ROW: usize, const COL: usize> Index<KeyPos> for Timers<ROW, COL> {
+impl<const ROW: usize, const COL: usize> Index<KeyIndex<ROW>> for Timers<ROW, COL> {
     type Output = u8;
 
-    fn index(&self, pos: KeyPos) -> &u8 {
-        &self.0[pos.col as usize][pos.row as usize]
+    fn index(&self, KeyIndex(index): KeyIndex<ROW>) -> &u8 {
+        &self.0.as_flattened()[index as usize]
     }
 }
 
-impl<const ROW: usize, const COL: usize> IndexMut<KeyPos> for Timers<ROW, COL> {
-    fn index_mut(&mut self, pos: KeyPos) -> &mut u8 {
-        &mut self.0[pos.col as usize][pos.row as usize]
+impl<const ROW: usize, const COL: usize> IndexMut<KeyIndex<ROW>> for Timers<ROW, COL> {
+    fn index_mut(&mut self, KeyIndex(index): KeyIndex<ROW>) -> &mut u8 {
+        &mut self.0.as_flattened_mut()[index as usize]
     }
 }
 
@@ -107,6 +121,7 @@ struct KeyStates<const ROW: usize, const COL: usize, const WORDS: usize> {
 
 impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL, WORDS> {
     const RELEASED: Self = {
+        assert!(ROW * COL <= u8::MAX as usize + 1, "a matrix can have at most 256 keys");
         assert!(ROW * COL <= WORDS * u32::BITS as usize, "WORDS must hold one bit per key");
         Self {
             active: KeySet::EMPTY,
@@ -115,66 +130,62 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
         }
     };
 
+    /// Every key in index order, which is the order of `[[_; ROW]; COL]` flattened.
+    fn keys() -> impl Iterator<Item = KeyIndex<ROW>> {
+        (0..ROW * COL).map(|index| KeyIndex(index as u8))
+    }
+
     /// The keys that aren't released: they debounce or are held.
     fn needing_watch(&self) -> impl Iterator<Item = (KeyPos, WatchedKey)> + '_ {
-        (self.active | self.debouncing).iter().map(|pos| {
-            let time_left = self.time_left[pos];
-            let key = match (self.pressed(pos), self.debouncing[pos]) {
+        (self.active | self.debouncing).iter().map(|key| {
+            let time_left = self.time_left[key];
+            let watched = match (self.pressed(key), self.debouncing[key]) {
                 (true, false) => WatchedKey::Held,
                 (true, true) => WatchedKey::Releasing(time_left),
                 (false, _) => WatchedKey::Pressing(time_left),
             };
-            (pos, key)
+            (key.into(), watched)
         })
     }
 
     /// Debounce the key on a new reading. Returns whether it is pressed now if it changed.
-    fn update(&mut self, pos: KeyPos, active: bool) -> Option<bool> {
-        let time_left = &mut self.time_left[pos];
-        let debouncing = self.debouncing[pos];
+    fn update(&mut self, key: KeyIndex<ROW>, active: bool) -> Option<bool> {
+        let time_left = &mut self.time_left[key];
+        let debouncing = self.debouncing[key];
         // A debounce ends once its time runs out, even if this reading went back: the key watcher may have
         // ended it while the CPU slept, before this reading.
         let changed = debouncing && *time_left == 0;
-        let pressed = (self.active[pos] != debouncing) != changed;
+        let pressed = (self.active[key] != debouncing) != changed;
         // A reading that differs from the reported state starts a debounce, unless one runs already; one
         // that matches ends it.
         if active != pressed && (!debouncing || changed) {
             *time_left = DEBOUNCE_MS;
         }
-        self.active.set(pos, active);
-        self.debouncing.set(pos, active != pressed);
+        self.active.set(key, active);
+        self.debouncing.set(key, active != pressed);
         changed.then_some(pressed)
     }
 
     /// Count every debounce down by `ms`, stopping at zero.
     fn count_down(&mut self, ms: u8) {
-        for pos in self.debouncing.iter() {
-            self.time_left[pos] = self.time_left[pos].saturating_sub(ms);
+        for key in self.debouncing.iter() {
+            self.time_left[key] = self.time_left[key].saturating_sub(ms);
         }
     }
 
     /// Take what the key watcher sampled for a key: `None` if it reads its reported state, or the
     /// milliseconds left until it changes. A debounce that ran out changes the key at the next update.
-    fn set_time_left(&mut self, pos: KeyPos, time_left: Option<u8>) {
-        let pressed = self.pressed(pos);
-        self.debouncing.set(pos, time_left.is_some());
-        self.active.set(pos, pressed != time_left.is_some());
+    fn set_time_left(&mut self, key: KeyIndex<ROW>, time_left: Option<u8>) {
+        let pressed = self.pressed(key);
+        self.debouncing.set(key, time_left.is_some());
+        self.active.set(key, pressed != time_left.is_some());
         if let Some(ms) = time_left {
-            self.time_left[pos] = ms;
+            self.time_left[key] = ms;
         }
     }
 
-    fn pressed(&self, pos: KeyPos) -> bool {
-        self.active[pos] != self.debouncing[pos]
-    }
-
-    fn positions() -> impl Iterator<Item = KeyPos> {
-        (0..COL).flat_map(|col| {
-            (0..ROW).map(move |row| KeyPos {
-                row: row as u8,
-                col: col as u8,
-            })
-        })
+    fn pressed(&self, key: KeyIndex<ROW>) -> bool {
+        self.active[key] != self.debouncing[key]
     }
 }
 
@@ -263,8 +274,9 @@ impl<
 
     /// Debounce every key on its new reading and report the keys that changed.
     async fn debounce(&mut self, key_active: [[bool; ROW]; COL]) {
-        for pos in KeyStates::<ROW, COL, WORDS>::positions() {
-            if let Some(pressed) = self.keys.update(pos, key_active[pos.col as usize][pos.row as usize]) {
+        for (key, &active) in KeyStates::<ROW, COL, WORDS>::keys().zip(key_active.as_flattened()) {
+            if let Some(pressed) = self.keys.update(key, active) {
+                let pos = KeyPos::from(key);
                 let (row, col) = (pos.row as usize + ROW_OFFSET, pos.col as usize + COL_OFFSET);
                 publish_event_async(KeyboardEvent::key(row as u8, col as u8, pressed)).await;
             }
@@ -287,7 +299,7 @@ impl<
             return self.keys.count_down(1);
         };
         for (pos, time_left) in key_watcher.watch().await {
-            self.keys.set_time_left(pos, time_left);
+            self.keys.set_time_left(pos.into(), time_left);
         }
     }
 }
@@ -315,46 +327,53 @@ mod tests {
     use super::*;
 
     const POS: KeyPos = KeyPos { row: 1, col: 0 };
+    const KEY: KeyIndex<2> = KeyIndex(1);
 
     #[test]
     fn key_changes_at_the_first_update_after_its_debounce_ran_out() {
         let mut keys = KeyStates::<2, 2, 1>::RELEASED;
-        assert_eq!(keys.update(POS, true), None);
+        assert_eq!(keys.update(KEY, true), None);
         assert!(matches!(keys.needing_watch().next(), Some((pos, WatchedKey::Pressing(DEBOUNCE_MS))) if pos == POS));
         keys.count_down(DEBOUNCE_MS - 1);
-        assert_eq!(keys.update(POS, true), None);
+        assert_eq!(keys.update(KEY, true), None);
         keys.count_down(1);
         // The key changes even though the reading went back, and starts to debounce its release.
-        assert_eq!(keys.update(POS, false), Some(true));
+        assert_eq!(keys.update(KEY, false), Some(true));
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Releasing(DEBOUNCE_MS)))));
     }
 
     #[test]
     fn reading_the_reported_state_again_ends_the_debounce() {
         let mut keys = KeyStates::<2, 2, 1>::RELEASED;
-        keys.update(POS, true);
+        keys.update(KEY, true);
         keys.count_down(DEBOUNCE_MS);
-        keys.update(POS, true);
+        keys.update(KEY, true);
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Held))));
-        keys.update(POS, false);
+        keys.update(KEY, false);
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Releasing(_)))));
-        assert_eq!(keys.update(POS, true), None);
+        assert_eq!(keys.update(KEY, true), None);
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Held))));
-        keys.update(POS, false);
+        keys.update(KEY, false);
         keys.count_down(DEBOUNCE_MS);
-        assert_eq!(keys.update(POS, false), Some(false));
+        assert_eq!(keys.update(KEY, false), Some(false));
         assert!(keys.needing_watch().next().is_none());
+    }
+
+    #[test]
+    fn key_index_converts_to_and_from_key_pos() {
+        assert_eq!(KeyIndex::<2>::from(POS), KEY);
+        assert_eq!(KeyPos::from(KeyIndex::<4>(9)), KeyPos { row: 1, col: 2 });
     }
 
     #[test]
     fn time_left_from_the_watcher_keeps_the_reported_state() {
         let mut keys = KeyStates::<2, 2, 1>::RELEASED;
-        keys.update(POS, true);
+        keys.update(KEY, true);
         keys.count_down(DEBOUNCE_MS);
-        keys.update(POS, true);
-        keys.set_time_left(POS, Some(5));
+        keys.update(KEY, true);
+        keys.set_time_left(KEY, Some(5));
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Releasing(5)))));
-        keys.set_time_left(POS, None);
+        keys.set_time_left(KEY, None);
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Held))));
     }
 }
