@@ -29,6 +29,7 @@ const DEBOUNCE_MS: u8 = {
 struct KeyIndex<const ROW: usize>(u8);
 
 impl<const ROW: usize> From<KeyIndex<ROW>> for KeyPos {
+    #[inline(always)]
     fn from(KeyIndex(index): KeyIndex<ROW>) -> Self {
         KeyPos {
             row: (index as usize % ROW) as u8,
@@ -38,6 +39,7 @@ impl<const ROW: usize> From<KeyIndex<ROW>> for KeyPos {
 }
 
 impl<const ROW: usize> From<KeyPos> for KeyIndex<ROW> {
+    #[inline(always)]
     fn from(pos: KeyPos) -> Self {
         Self((pos.col as usize * ROW + pos.row as usize) as u8)
     }
@@ -50,6 +52,7 @@ pub struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
 impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
 
+    #[inline(always)]
     fn set(&mut self, key: KeyIndex<ROW>, contained: bool) {
         let (word, bit) = Self::locate(key);
         if contained {
@@ -59,6 +62,7 @@ impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
         }
     }
 
+    #[inline(always)]
     fn iter(self) -> impl Iterator<Item = KeyIndex<ROW>> {
         self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
             core::iter::from_fn(move || {
@@ -69,6 +73,7 @@ impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
         })
     }
 
+    #[inline(always)]
     fn locate(KeyIndex(index): KeyIndex<ROW>) -> (usize, u32) {
         (index as usize / u32::BITS as usize, 1 << (index as u32 % u32::BITS))
     }
@@ -78,6 +83,7 @@ impl<const ROW: usize, const WORDS: usize> Index<KeyIndex<ROW>> for KeySet<ROW, 
     type Output = bool;
 
     /// Whether the set contains the key. A bit has no address, so the result points to a constant.
+    #[inline(always)]
     fn index(&self, key: KeyIndex<ROW>) -> &bool {
         let (word, bit) = Self::locate(key);
         if self.0[word] & bit != 0 { &true } else { &false }
@@ -86,6 +92,7 @@ impl<const ROW: usize, const WORDS: usize> Index<KeyIndex<ROW>> for KeySet<ROW, 
 
 impl<const ROW: usize, const WORDS: usize> BitOr for KeySet<ROW, WORDS> {
     type Output = Self;
+    #[inline(always)]
     fn bitor(self, other: Self) -> Self {
         Self(core::array::from_fn(|i| self.0[i] | other.0[i]))
     }
@@ -97,12 +104,14 @@ struct Timers<const ROW: usize, const COL: usize>([[u8; ROW]; COL]);
 impl<const ROW: usize, const COL: usize> Index<KeyIndex<ROW>> for Timers<ROW, COL> {
     type Output = u8;
 
+    #[inline(always)]
     fn index(&self, KeyIndex(index): KeyIndex<ROW>) -> &u8 {
         &self.0.as_flattened()[index as usize]
     }
 }
 
 impl<const ROW: usize, const COL: usize> IndexMut<KeyIndex<ROW>> for Timers<ROW, COL> {
+    #[inline(always)]
     fn index_mut(&mut self, KeyIndex(index): KeyIndex<ROW>) -> &mut u8 {
         &mut self.0.as_flattened_mut()[index as usize]
     }
@@ -131,6 +140,7 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
     };
 
     /// Every key in index order, which is the order of `[[_; ROW]; COL]` flattened.
+    #[inline(always)]
     fn keys() -> impl Iterator<Item = KeyIndex<ROW>> {
         (0..ROW * COL).map(|index| KeyIndex(index as u8))
     }
@@ -188,6 +198,7 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
         }
     }
 
+    #[inline(always)]
     fn pressed(&self, key: KeyIndex<ROW>) -> bool {
         self.active[key] != self.debouncing[key]
     }
