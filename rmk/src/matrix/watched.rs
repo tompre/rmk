@@ -115,21 +115,20 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         if !self.keys.iter().flatten().any(KeyState::needs_watching) {
             return self.driver.wait_for_any_key().await;
         }
+        // `flatten` walks the keys column by column, so the `i`-th key is at `i / ROW, i % ROW`.
         let key_watcher = self
             .keys
             .iter_mut()
+            .flatten()
             .enumerate()
-            .flat_map(|(col, keys_on_col)| {
-                keys_on_col.iter_mut().enumerate().map(move |(row, key)| {
-                    let pos = KeyPos {
-                        row: row as u8,
-                        col: col as u8,
-                    };
-                    (pos, key)
-                })
-            })
             .filter(|(_, key)| key.needs_watching())
-            .try_fold(self.driver.key_watcher(), |key_watcher, (pos, key)| key_watcher.add(pos, key));
+            .try_fold(self.driver.key_watcher(), |key_watcher, (i, key)| {
+                let pos = KeyPos {
+                    row: (i % ROW) as u8,
+                    col: (i / ROW) as u8,
+                };
+                key_watcher.add(pos, key)
+            });
         match key_watcher {
             Ok(key_watcher) => key_watcher.watch().await,
             Err(KeyWatcherFull) => Timer::after(SCAN_INTERVAL).await,
