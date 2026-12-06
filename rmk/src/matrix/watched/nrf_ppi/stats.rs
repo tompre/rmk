@@ -83,10 +83,10 @@ impl Stats {
                     counts.unknown_key_wakes += 1;
                 } else if counters
                     .clone()
-                    .any(|(counter, key)| key.pressed && counter.hit_confirmed_absence())
+                    .any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence())
                 {
                     counts.release_wakes += 1;
-                } else if counters.any(|(counter, key)| key.active && counter.hit_first_absence()) {
+                } else if counters.any(|(counter, slot)| slot.key.active() && counter.hit_first_absence()) {
                     // Only keys that read pressed have the first absence armed.
                     counts.first_absence_wakes += 1;
                 } else {

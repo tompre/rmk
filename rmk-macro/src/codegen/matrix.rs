@@ -254,7 +254,7 @@ pub(crate) fn expand_matrix_new(
 ) -> proc_macro2::TokenStream {
     if chip.series == ChipSeries::Nrf52 {
         quote! {
-            let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, { (#rows * #cols).div_ceil(32) }, #row_offset, #col_offset>::new(
+            let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
                 ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
                     row_pins,
                     col_pins,
