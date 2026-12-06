@@ -16,7 +16,7 @@ pub mod nrf_ppi;
 /// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
 /// much latency.
 const DEBOUNCE_MS: u8 = {
-    assert!(
+    core::assert!(
         DEBOUNCE_THRESHOLD <= u8::MAX as u16,
         "the debounce time must be at most 255 ms"
     );
@@ -121,8 +121,8 @@ struct KeyStates<const ROW: usize, const COL: usize, const WORDS: usize> {
 
 impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL, WORDS> {
     const RELEASED: Self = {
-        assert!(ROW * COL <= u8::MAX as usize + 1, "a matrix can have at most 256 keys");
-        assert!(ROW * COL <= WORDS * u32::BITS as usize, "WORDS must hold one bit per key");
+        core::assert!(ROW * COL <= u8::MAX as usize + 1, "a matrix can have at most 256 keys");
+        core::assert!(ROW * COL <= WORDS * u32::BITS as usize, "WORDS must hold one bit per key");
         Self {
             active: KeySet::EMPTY,
             debouncing: KeySet::EMPTY,
