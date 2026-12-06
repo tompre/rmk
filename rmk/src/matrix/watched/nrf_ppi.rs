@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{DEBOUNCE_TIME, KeyGrid, KeyState, KeyWatcher, Sample, WatchedMatrixDriver};
+use super::{DEBOUNCE_TIME, KeyState, KeyWatcher, Sample, WatchedMatrixDriver};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -143,17 +143,19 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
 impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMatrixDriver<ROW, COL> {
     type KeyWatcher<'a> = PpiKeyWatcher<'a, ROW, COL>;
 
-    fn scan(&mut self, keys: &mut KeyGrid<ROW, COL>) {
-        for (col_pin, keys) in self.col_pins.iter_mut().zip(keys.iter_mut()) {
+    fn scan(&mut self) -> [[bool; ROW]; COL] {
+        let mut key_active = [[false; ROW]; COL];
+        for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
             // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
             cortex_m::asm::delay(64);
             // Reading a GPIO takes longer than an input pin needs to rise.
             col_pin.set_high();
-            for (row_pin, key) in self.row_pins.iter().zip(keys.iter_mut()) {
-                key.active = row_pin.is_high();
+            for (row_pin, level) in self.row_pins.iter().zip(levels.iter_mut()) {
+                *level = row_pin.is_high();
             }
             col_pin.set_low();
         }
+        key_active
     }
 
     async fn wait_for_any_key(&mut self) {

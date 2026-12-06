@@ -33,14 +33,11 @@ impl KeyState {
     }
 }
 
-/// The debounce state of every key, indexed `[col][row]`.
-pub type KeyGrid<const ROW: usize, const COL: usize> = [[KeyState; ROW]; COL];
-
 /// Drives the matrix pins: scans the keys, sleeps until a key is pressed, and hands held keys to a
 /// [`KeyWatcher`] that keeps debouncing them in hardware while the CPU sleeps.
 pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
-    /// Read whether each key is active into its `active`.
-    fn scan(&mut self, keys: &mut KeyGrid<ROW, COL>);
+    /// Read whether each key is active, indexed `[col][row]`.
+    fn scan(&mut self) -> [[bool; ROW]; COL];
 
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
@@ -76,7 +73,8 @@ pub struct Sample {
 pub struct WatchedMatrix<D, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
 {
     driver: D,
-    keys: KeyGrid<ROW, COL>,
+    /// The debounce state of every key, indexed `[col][row]`.
+    keys: [[KeyState; ROW]; COL],
 }
 
 impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFSET: usize>
@@ -91,14 +89,15 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
 
     /// Debounce every key on its new reading like `DefaultDebouncer`: a key changes once it has read
     /// differently from its reported state for `DEBOUNCE_TIME`.
-    async fn debounce(&mut self) {
+    async fn debounce(&mut self, key_active: &[[bool; ROW]; COL]) {
         let now = Instant::now();
         for col in 0..COL {
             for row in 0..ROW {
                 let key = &mut self.keys[col][row];
+                key.active = key_active[col][row];
                 // The key has read differently from `pressed` since `changed_at`. Once that lasted
-                // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the driver may
-                // have ended the debounce while the CPU slept, before this reading.
+                // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the key watcher
+                // may have ended the debounce while the CPU slept, before this reading.
                 if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
                     key.pressed = !key.pressed;
                     key.changed_at = None;
@@ -144,8 +143,8 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
 {
     async fn run(&mut self) -> ! {
         loop {
-            self.driver.scan(&mut self.keys);
-            self.debounce().await;
+            let key_active = self.driver.scan();
+            self.debounce(&key_active).await;
             self.wait().await;
         }
     }
