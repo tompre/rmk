@@ -53,13 +53,11 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
         Self: 'a;
 }
 
-/// The hardware can't watch a key together with the keys added so far.
-pub struct KeyWatcherFull;
-
 /// Debounces the keys added to it in hardware while the CPU sleeps.
-pub trait KeyWatcher<'a>: Sized {
-    /// Add a key with its debounce state. A full key watcher is dropped.
-    fn add(self, pos: KeyPos, key: &'a mut KeyState) -> Result<Self, KeyWatcherFull>;
+pub trait KeyWatcher<'a> {
+    /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
+    /// the keys added so far.
+    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> bool;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
     /// watched key may have changed or a new key is pressed. Then write what the hardware sampled into
@@ -109,26 +107,25 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         }
     }
 
-    /// Wait for the next change: sleep until any key is pressed if no key needs watching, otherwise let the
-    /// key watcher debounce the keys while the CPU sleeps. Fails if they don't fit the key watcher.
-    async fn wait(&mut self) -> Result<(), KeyWatcherFull> {
+    /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
+    /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
+    async fn wait(&mut self) {
         if !self.keys.iter().flatten().any(KeyState::needs_watching) {
-            self.driver.wait_for_any_key().await;
-            return Ok(());
+            return self.driver.wait_for_any_key().await;
         }
         let mut key_watcher = self.driver.key_watcher();
-        // `flatten` walks the keys column by column, so the `i`-th key is at `i / ROW, i % ROW`.
-        for (i, key) in self.keys.iter_mut().flatten().enumerate() {
-            if key.needs_watching() {
+        for (col, keys_on_col) in self.keys.iter_mut().enumerate() {
+            for (row, key) in keys_on_col.iter_mut().enumerate() {
                 let pos = KeyPos {
-                    row: (i % ROW) as u8,
-                    col: (i / ROW) as u8,
+                    row: row as u8,
+                    col: col as u8,
                 };
-                key_watcher = key_watcher.add(pos, key)?;
+                if key.needs_watching() && !key_watcher.add(pos, key) {
+                    return Timer::after(SCAN_INTERVAL).await;
+                }
             }
         }
-        key_watcher.watch().await;
-        Ok(())
+        key_watcher.watch().await
     }
 }
 
@@ -139,10 +136,7 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         loop {
             self.driver.scan(&mut self.keys);
             self.debounce().await;
-            // Keys that don't fit the key watcher are polled.
-            if let Err(KeyWatcherFull) = self.wait().await {
-                Timer::after(SCAN_INTERVAL).await;
-            }
+            self.wait().await;
         }
     }
 }

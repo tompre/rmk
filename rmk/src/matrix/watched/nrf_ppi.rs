@@ -35,7 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{DEBOUNCE_TIME, KeyGrid, KeyState, KeyWatcher, KeyWatcherFull, WatchedMatrixDriver};
+use super::{DEBOUNCE_TIME, KeyGrid, KeyState, KeyWatcher, WatchedMatrixDriver};
 use crate::DEBOUNCE_THRESHOLD;
 use crate::event::KeyPos;
 
@@ -186,14 +186,17 @@ pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
 }
 
 impl<'a, const ROW: usize, const COL: usize> KeyWatcher<'a> for PpiKeyWatcher<'a, ROW, COL> {
-    fn add(mut self, pos: KeyPos, state: &'a mut KeyState) -> Result<Self, KeyWatcherFull> {
-        self.slots.push(Slot { pos, state }).map_err(|_| KeyWatcherFull)?;
+    fn add(&mut self, pos: KeyPos, state: &'a mut KeyState) -> bool {
+        if self.slots.push(Slot { pos, state }).is_err() {
+            return false;
+        }
         let mut channels = PpiChannels::dry_run();
         wire_ppi(&mut channels, &self.slots, &SlotPins::of(&self.slots));
         if channels.used > FREE_PPI_CHANNELS {
-            return Err(KeyWatcherFull);
+            self.slots.pop();
+            return false;
         }
-        Ok(self)
+        true
     }
 
     async fn watch(mut self) {
