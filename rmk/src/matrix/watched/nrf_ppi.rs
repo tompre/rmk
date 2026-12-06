@@ -144,8 +144,8 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
     type KeyWatcher<'a> = PpiKeyWatcher<'a, ROW, COL>;
 
     fn scan(&mut self) -> [[bool; ROW]; COL] {
-        let mut key_active = [[false; ROW]; COL];
-        for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
+        let mut active_keys = [[false; ROW]; COL];
+        for (col_pin, levels) in self.col_pins.iter_mut().zip(active_keys.iter_mut()) {
             // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
             cortex_m::asm::delay(64);
             // Reading a GPIO takes longer than an input pin needs to rise.
@@ -155,7 +155,7 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
             }
             col_pin.set_low();
         }
-        key_active
+        active_keys
     }
 
     async fn wait_for_any_key(&mut self) {
