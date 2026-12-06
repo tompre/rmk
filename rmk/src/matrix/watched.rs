@@ -44,7 +44,7 @@ impl<const ROW: usize> From<KeyPos> for KeyIndex<ROW> {
 }
 
 /// A set of keys with one bit per key: key `i` is bit `i`. `WORDS` must hold `ROW * COL` bits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
 
 impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
@@ -133,6 +133,10 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> KeyStates<ROW, COL,
     /// Every key in index order, which is the order of `[[_; ROW]; COL]` flattened.
     fn keys() -> impl Iterator<Item = KeyIndex<ROW>> {
         (0..ROW * COL).map(|index| KeyIndex(index as u8))
+    }
+
+    fn all_released(&self) -> bool {
+        self.active | self.debouncing == KeySet::EMPTY
     }
 
     /// The keys that aren't released: they debounce or are held.
@@ -286,13 +290,11 @@ impl<
     /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
     /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
     async fn wait(&mut self) {
-        let added = {
-            let mut keys = self.keys.needing_watch().peekable();
-            if keys.peek().is_none() {
-                return self.driver.wait_for_any_key().await;
-            }
-            keys.try_fold(self.driver.key_watcher(), |watcher, (pos, key)| watcher.add(pos, key))
-        };
+        if self.keys.all_released() {
+            return self.driver.wait_for_any_key().await;
+        }
+        let added = (self.keys.needing_watch())
+            .try_fold(self.driver.key_watcher(), |watcher, (pos, key)| watcher.add(pos, key));
         let Ok(key_watcher) = added else {
             // The time left counts whole milliseconds. Counting the least time slept only delays a
             // debounce, it never ends one early.
@@ -357,7 +359,7 @@ mod tests {
         keys.update(KEY, false);
         keys.count_down(DEBOUNCE_MS);
         assert_eq!(keys.update(KEY, false), Some(false));
-        assert!(keys.needing_watch().next().is_none());
+        assert!(keys.all_released());
     }
 
     #[test]
