@@ -143,18 +143,13 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
 impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMatrixDriver<ROW, COL> {
     type KeyWatcher<'a> = PpiKeyWatcher<'a, ROW, COL>;
 
-    fn scan(&mut self) -> [[bool; ROW]; COL] {
-        let mut key_active = [[false; ROW]; COL];
-        for (col_pin, levels) in self.col_pins.iter_mut().zip(key_active.iter_mut()) {
-            // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
-            cortex_m::asm::delay(64);
-            // Reading a GPIO takes longer than an input pin needs to rise.
-            col_pin.set_high();
-            for (row_pin, level) in self.row_pins.iter().zip(levels.iter_mut()) {
-                *level = row_pin.is_high();
-            }
-            col_pin.set_low();
-        }
+    fn read_col(&mut self, col: usize) -> [bool; ROW] {
+        // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
+        cortex_m::asm::delay(64);
+        // Reading a GPIO takes longer than an input pin needs to rise.
+        self.col_pins[col].set_high();
+        let key_active = self.row_pins.each_ref().map(PpiInputPin::is_high);
+        self.col_pins[col].set_low();
         key_active
     }
 
@@ -175,6 +170,7 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
         PpiKeyWatcher {
             driver: self,
             slots: Vec::new(),
+            gpiote: Vec::new(),
             wired: false,
         }
     }
@@ -185,6 +181,8 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
 pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
     driver: &'a mut PpiMatrixDriver<ROW, COL>,
     slots: Vec<Slot, MAX_SLOTS>,
+    /// The GPIOTE channels that control the slots' pins while the PPI loop is wired.
+    gpiote: Vec<GpioteChannel, GPIOTE_CHANNELS>,
     /// Set while the PPI loop is wired, until `stop` undoes the wiring.
     wired: bool,
 }
@@ -231,17 +229,19 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             }
         }
         for (g, &col) in pins.outputs.iter().enumerate() {
-            driver.col_pins[col].attach_gpiote(g);
+            self.gpiote.push(driver.col_pins[col].attach_gpiote(g)).ok();
         }
         for (i, &row) in pins.inputs.iter().enumerate() {
-            driver.row_pins[row].attach_gpiote(pins.input_channel(i));
+            self.gpiote.push(driver.row_pins[row].attach_gpiote(pins.input_channel(i))).ok();
         }
         driver.clock.set_window_count(pins.outputs.len());
         wire_ppi(&mut PpiChannels::live(), &self.slots, &pins);
         enable_wake_interrupts(&self.slots);
 
-        // The first window starts now: its group is enabled and its output pin goes HIGH. If the clock
-        // has to settle first, this first pulse runs longer, which a present key survives.
+        // Start the first window by hand; the PPI loop starts every later one. Enable PPI group 0, which
+        // holds the channels of the first output pin, and drive that pin HIGH through its GPIOTE channel 0
+        // to start the pulse. If the clock has to settle first, this pulse runs longer, which a present
+        // key survives.
         pac::PPI.tasks_chg(0).en().write_value(1);
         pac::GPIOTE.tasks_set(0).write_value(1);
         let waited = self.driver.clock.start().await;
@@ -343,9 +343,7 @@ impl<const ROW: usize, const COL: usize> PpiKeyWatcher<'_, ROW, COL> {
         for g in 0..PPI_GROUPS {
             ppi.chg(g).write(|w| w.0 = 0);
         }
-        for ch in 0..GPIOTE_CHANNELS {
-            pac::GPIOTE.config(ch).write(|w| w.set_mode(GpioteMode::Disabled));
-        }
+        self.gpiote.clear();
         pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
         for counter in COUNTERS {
             counter.disarm();
@@ -687,13 +685,14 @@ impl PpiInputPin {
     }
 
     /// Hand the pin to GPIOTE channel `ch`, which raises its IN event on a rising edge.
-    fn attach_gpiote(&self, ch: usize) {
+    fn attach_gpiote(&self, ch: usize) -> GpioteChannel {
         pac::GPIOTE.config(ch).write(|w| {
             w.set_mode(GpioteMode::Event);
             w.set_psel(self.id % 32);
             w.set_port(self.id >= 32);
             w.set_polarity(Polarity::LoToHi);
         });
+        GpioteChannel(ch)
     }
 }
 
@@ -721,7 +720,7 @@ impl PpiOutputPin {
     }
 
     /// Hand the pin to GPIOTE channel `ch`, starting LOW, so PPI can drive it with SET and CLR.
-    fn attach_gpiote(&self, ch: usize) {
+    fn attach_gpiote(&self, ch: usize) -> GpioteChannel {
         pac::GPIOTE.config(ch).write(|w| {
             w.set_mode(GpioteMode::Task);
             w.set_psel(self.id % 32);
@@ -729,10 +728,22 @@ impl PpiOutputPin {
             w.set_polarity(Polarity::None);
             w.set_outinit(Outinit::Low);
         });
+        GpioteChannel(ch)
     }
 }
 
-/// PpiPeripherals the driver drives through their registers. Owning them keeps other drivers off them.
+/// A GPIOTE channel that controls a pin. Dropping it disables the channel, which hands the pin back to
+/// GPIO.
+#[must_use]
+struct GpioteChannel(usize);
+
+impl Drop for GpioteChannel {
+    fn drop(&mut self) {
+        pac::GPIOTE.config(self.0).write(|w| w.set_mode(GpioteMode::Disabled));
+    }
+}
+
+/// Peripherals the driver drives through their registers. Owning them keeps other drivers off them.
 pub struct PpiPeripherals {
     pub rtc: Peri<'static, peripherals::RTC2>,
     pub timers: (

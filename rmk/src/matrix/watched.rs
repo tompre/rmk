@@ -36,8 +36,8 @@ impl KeyState {
 /// Drives the matrix pins: scans the keys, sleeps until a key is pressed, and hands held keys to a
 /// [`KeyWatcher`] that keeps debouncing them in hardware while the CPU sleeps.
 pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
-    /// Read whether each key is active, indexed `[col][row]`.
-    fn scan(&mut self) -> [[bool; ROW]; COL];
+    /// Drive output pin `col` and read whether each key on it is active, indexed by row.
+    fn read_col(&mut self, col: usize) -> [bool; ROW];
 
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
@@ -86,66 +86,61 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
             keys: [[KeyState::default(); ROW]; COL],
         }
     }
-
-    /// Debounce every key on its new reading like `DefaultDebouncer`: a key changes once it has read
-    /// differently from its reported state for `DEBOUNCE_TIME`.
-    async fn debounce(&mut self, key_active: &[[bool; ROW]; COL]) {
-        let now = Instant::now();
-        for col in 0..COL {
-            for row in 0..ROW {
-                let key = &mut self.keys[col][row];
-                key.active = key_active[col][row];
-                // The key has read differently from `pressed` since `changed_at`. Once that lasted
-                // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the key watcher
-                // may have ended the debounce while the CPU slept, before this reading.
-                if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
-                    key.pressed = !key.pressed;
-                    key.changed_at = None;
-                    let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, key.pressed);
-                    publish_event_async(event).await;
-                }
-                // A reading that differs from the new state starts a new debounce.
-                if key.active == key.pressed {
-                    key.changed_at = None;
-                } else {
-                    key.changed_at.get_or_insert(now);
-                }
-            }
-        }
-    }
-
-    /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
-    /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
-    async fn wait(&mut self) {
-        if !self.keys.iter().flatten().any(KeyState::needs_watching) {
-            return self.driver.wait_for_any_key().await;
-        }
-        let mut key_watcher = self.driver.key_watcher();
-        for (col, keys_on_col) in self.keys.iter().enumerate() {
-            for (row, key) in keys_on_col.iter().enumerate() {
-                let pos = KeyPos {
-                    row: row as u8,
-                    col: col as u8,
-                };
-                if key.needs_watching() && !key_watcher.add(pos, key) {
-                    return Timer::after(SCAN_INTERVAL).await;
-                }
-            }
-        }
-        for Sample { pos, changed_at } in key_watcher.watch().await {
-            self.keys[pos.col as usize][pos.row as usize].changed_at = changed_at;
-        }
-    }
 }
 
 impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFSET: usize>
     Runnable for WatchedMatrix<D, ROW, COL, ROW_OFFSET, COL_OFFSET>
 {
     async fn run(&mut self) -> ! {
-        loop {
-            let key_active = self.driver.scan();
-            self.debounce(&key_active).await;
-            self.wait().await;
+        'scan: loop {
+            // Read the keys column by column and debounce each on its reading like `DefaultDebouncer`: a
+            // key changes once it has read differently from its reported state for `DEBOUNCE_TIME`.
+            for col in 0..COL {
+                let key_active = self.driver.read_col(col);
+                let now = Instant::now();
+                for row in 0..ROW {
+                    let key = &mut self.keys[col][row];
+                    key.active = key_active[row];
+                    // The key has read differently from `pressed` since `changed_at`. Once that lasted
+                    // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the key watcher
+                    // may have ended the debounce while the CPU slept, before this reading.
+                    if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
+                        key.pressed = !key.pressed;
+                        key.changed_at = None;
+                        let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, key.pressed);
+                        publish_event_async(event).await;
+                    }
+                    // A reading that differs from the new state starts a new debounce.
+                    if key.active == key.pressed {
+                        key.changed_at = None;
+                    } else {
+                        key.changed_at.get_or_insert(now);
+                    }
+                }
+            }
+
+            // With no key to watch, sleep until any key is pressed.
+            if !self.keys.iter().flatten().any(KeyState::needs_watching) {
+                self.driver.wait_for_any_key().await;
+                continue;
+            }
+            // Let the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
+            let mut key_watcher = self.driver.key_watcher();
+            for (col, keys_on_col) in self.keys.iter().enumerate() {
+                for (row, key) in keys_on_col.iter().enumerate() {
+                    let pos = KeyPos {
+                        row: row as u8,
+                        col: col as u8,
+                    };
+                    if key.needs_watching() && !key_watcher.add(pos, key) {
+                        Timer::after(SCAN_INTERVAL).await;
+                        continue 'scan;
+                    }
+                }
+            }
+            for Sample { pos, changed_at } in key_watcher.watch().await {
+                self.keys[pos.col as usize][pos.row as usize].changed_at = changed_at;
+            }
         }
     }
 }
