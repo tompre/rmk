@@ -226,7 +226,7 @@ impl WatchedKey {
     }
 }
 
-/// The hardware can't watch a key together with the keys added before it.
+/// The hardware can't watch all the keys together.
 #[derive(Debug)]
 pub struct WatcherFull;
 
@@ -239,18 +239,19 @@ pub trait WatchedMatrixDriver<const ROW: usize, const WORDS: usize> {
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
 
-    /// Create a key watcher without keys.
-    fn key_watcher(&mut self) -> Self::KeyWatcher<'_>;
+    /// Set up a key watcher for the keys, unless the hardware can't watch them all together.
+    fn key_watcher(
+        &mut self,
+        keys: impl IntoIterator<Item = (KeyPos, WatchedKey)>,
+    ) -> Result<Self::KeyWatcher<'_>, WatcherFull>;
 
     type KeyWatcher<'a>: KeyWatcher
     where
         Self: 'a;
 }
 
-/// Debounces the keys added to it in hardware while the CPU sleeps.
-pub trait KeyWatcher: Sized {
-    fn add(self, pos: KeyPos, key: WatchedKey) -> Result<Self, WatcherFull>;
-
+/// Debounces its keys in hardware while the CPU sleeps.
+pub trait KeyWatcher {
     /// Let the hardware watch the keys while the CPU sleeps, until a watched key may have changed or a new
     /// key is pressed. Then return for each key `None` if it reads its reported state, or the milliseconds
     /// left until it changes: the matrix alone changes the reported state. Dropping the future undoes the
@@ -304,9 +305,7 @@ impl<
         if self.keys.all_released() {
             return self.driver.wait_for_any_key().await;
         }
-        let added = (self.keys.needing_watch())
-            .try_fold(self.driver.key_watcher(), |watcher, (pos, key)| watcher.add(pos, key));
-        let Ok(key_watcher) = added else {
+        let Ok(key_watcher) = self.driver.key_watcher(self.keys.needing_watch()) else {
             // The time left counts whole milliseconds. Counting the least time slept only delays a
             // debounce, it never ends one early.
             Timer::after_millis(1).await;
