@@ -1,13 +1,12 @@
 //! Measurements for checking the PPI driver on hardware, enabled by the `ppi_stats` feature. None of
 //! this is needed for watching: the driver calls these hooks and logs a summary every `STATS_INTERVAL`.
 
-use embassy_futures::select::Either3;
+use core::sync::atomic::Ordering;
+
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{
-    COUNTERS, Counter, EGU_UNKNOWN_KEY, MAX_SLOTS, RTC_CC_WINDOW_END, Slot, TIMER_CC_CONFIRMED_ABSENCE, WindowClock,
-};
+use super::{COUNTERS, Counter, EGU_UNKNOWN_KEY, MAX_SLOTS, Slot, WOKEN, WindowClock};
 
 /// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -57,42 +56,40 @@ impl Stats {
     /// Run before stopping RTC2. A counter past CC1 means the PPI loop stalled until the 24-bit wrap.
     pub(super) fn check_rtc(&mut self) {
         let rtc = pac::RTC2;
-        if rtc.counter().read().counter() > rtc.cc(RTC_CC_WINDOW_END).read().compare() + 1 {
+        if rtc.counter().read().counter() > rtc.cc(WindowClock::CC_WINDOW_END).read().compare() + 1 {
             self.counts.rtc_overruns += 1;
             warn!("ppi: RTC2 counter ran past CC1");
         }
     }
 
-    /// Account a `watch` that started at `slept_at` and ended with `wake`: an interrupt, a press on an
-    /// unwatched input pin, or the press deadline. Run before reading the counters back.
-    pub(super) fn record_sleep<P>(
+    /// Account a sleep that started at `slept_at` and woke on an interrupt, the press `deadline`, or else a
+    /// press on an unwatched input pin. Run right after waking.
+    pub(super) fn record_sleep(
         &mut self,
         slept_at: Instant,
-        wake: Either3<(), P, ()>,
+        deadline: Option<Instant>,
         slots: &[Slot],
         output_pins: usize,
     ) {
         let counts = &mut self.counts;
-        counts.watching[output_pins - 1] += Instant::now() - slept_at;
-        match wake {
-            Either3::Second(_) => counts.port_wakes += 1,
-            Either3::Third(()) => counts.deadline_wakes += 1,
-            Either3::First(()) => {
-                let mut counters = COUNTERS.iter().zip(slots);
-                if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
-                    counts.unknown_key_wakes += 1;
-                } else if counters
-                    .clone()
-                    .any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence())
-                {
-                    counts.release_wakes += 1;
-                } else if counters.any(|(counter, slot)| slot.key.active() && counter.hit_first_absence()) {
-                    // Only keys that read pressed have the first absence armed.
-                    counts.first_absence_wakes += 1;
-                } else {
-                    counts.spurious_wakes += 1;
-                }
+        let now = Instant::now();
+        counts.watching[output_pins - 1] += now - slept_at;
+        let mut counters = COUNTERS.iter().zip(slots);
+        if !WOKEN.load(Ordering::Acquire) {
+            if deadline.is_some_and(|at| at <= now) {
+                counts.deadline_wakes += 1;
+            } else {
+                counts.port_wakes += 1;
             }
+        } else if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
+            counts.unknown_key_wakes += 1;
+        } else if (counters.clone()).any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence()) {
+            counts.release_wakes += 1;
+        } else if counters.any(|(counter, slot)| slot.key.active() && counter.hit_first_absence()) {
+            // Only keys that read pressed have the first absence armed.
+            counts.first_absence_wakes += 1;
+        } else {
+            counts.spurious_wakes += 1;
         }
     }
 
@@ -127,6 +124,6 @@ impl Stats {
 impl Counter {
     /// The key missed `DEBOUNCE_MS` cycles in a row: its release is confirmed.
     fn hit_confirmed_absence(self) -> bool {
-        self.0.events_compare(TIMER_CC_CONFIRMED_ABSENCE).read() != 0
+        self.0.events_compare(Self::CC_CONFIRMED_ABSENCE).read() != 0
     }
 }

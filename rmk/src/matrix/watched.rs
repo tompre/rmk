@@ -45,7 +45,7 @@ impl<const ROW: usize> From<KeyPos> for KeyIndex<ROW> {
 
 /// A set of keys with one bit per key: key `i` is bit `i`. `WORDS` must hold `ROW * COL` bits.
 #[derive(Clone, Copy, PartialEq)]
-struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
+pub struct KeySet<const ROW: usize, const WORDS: usize>([u32; WORDS]);
 
 impl<const ROW: usize, const WORDS: usize> KeySet<ROW, WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
@@ -221,9 +221,9 @@ pub struct WatcherFull;
 
 /// Drives the matrix pins: scans the keys, sleeps until a key is pressed, and hands held keys to a
 /// [`KeyWatcher`] that keeps debouncing them in hardware while the CPU sleeps.
-pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
-    /// Read whether each key is active, indexed `[col][row]`.
-    fn scan(&mut self) -> [[bool; ROW]; COL];
+pub trait WatchedMatrixDriver<const ROW: usize, const WORDS: usize> {
+    /// Read which keys are active.
+    fn scan(&mut self) -> KeySet<ROW, WORDS>;
 
     /// Sleep until any key is pressed.
     async fn wait_for_any_key(&mut self);
@@ -261,7 +261,7 @@ pub struct WatchedMatrix<
 }
 
 impl<
-    D: WatchedMatrixDriver<ROW, COL>,
+    D: WatchedMatrixDriver<ROW, WORDS>,
     const ROW: usize,
     const COL: usize,
     const WORDS: usize,
@@ -277,9 +277,9 @@ impl<
     }
 
     /// Debounce every key on its new reading and report the keys that changed.
-    async fn debounce(&mut self, key_active: [[bool; ROW]; COL]) {
-        for (key, &active) in KeyStates::<ROW, COL, WORDS>::keys().zip(key_active.as_flattened()) {
-            if let Some(pressed) = self.keys.update(key, active) {
+    async fn debounce(&mut self, active: KeySet<ROW, WORDS>) {
+        for key in KeyStates::<ROW, COL, WORDS>::keys() {
+            if let Some(pressed) = self.keys.update(key, active[key]) {
                 let pos = KeyPos::from(key);
                 let (row, col) = (pos.row as usize + ROW_OFFSET, pos.col as usize + COL_OFFSET);
                 publish_event_async(KeyboardEvent::key(row as u8, col as u8, pressed)).await;
@@ -308,7 +308,7 @@ impl<
 }
 
 impl<
-    D: WatchedMatrixDriver<ROW, COL>,
+    D: WatchedMatrixDriver<ROW, WORDS>,
     const ROW: usize,
     const COL: usize,
     const WORDS: usize,
@@ -318,8 +318,8 @@ impl<
 {
     async fn run(&mut self) -> ! {
         loop {
-            let key_active = self.driver.scan();
-            self.debounce(key_active).await;
+            let active = self.driver.scan();
+            self.debounce(active).await;
             self.wait().await;
         }
     }
