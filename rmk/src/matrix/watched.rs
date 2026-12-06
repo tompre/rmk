@@ -48,21 +48,29 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
     /// Create a key watcher without keys.
     fn key_watcher(&mut self) -> Self::KeyWatcher<'_>;
 
-    type KeyWatcher<'a>: KeyWatcher<'a>
+    type KeyWatcher<'a>: KeyWatcher
     where
         Self: 'a;
 }
 
 /// Debounces the keys added to it in hardware while the CPU sleeps.
-pub trait KeyWatcher<'a> {
+pub trait KeyWatcher {
     /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
     /// the keys added so far.
-    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> bool;
+    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
-    /// watched key may have changed or a new key is pressed. Then write what the hardware sampled into
-    /// their `changed_at`. Dropping the future undoes the wiring.
-    async fn watch(self);
+    /// watched key may have changed or a new key is pressed. Then return what the hardware sampled for
+    /// each added key. Dropping the future undoes the wiring.
+    async fn watch(self) -> impl IntoIterator<Item = Sample>;
+}
+
+/// What the hardware sampled for a watched key. It is all a key watcher can report: the matrix alone
+/// decides when a key changes.
+pub struct Sample {
+    pub pos: KeyPos,
+    /// When the key started to read differently from its reported state, as in [`KeyState`].
+    pub changed_at: Option<Instant>,
 }
 
 pub struct WatchedMatrix<D, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
@@ -114,8 +122,8 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
             return self.driver.wait_for_any_key().await;
         }
         let mut key_watcher = self.driver.key_watcher();
-        for (col, keys_on_col) in self.keys.iter_mut().enumerate() {
-            for (row, key) in keys_on_col.iter_mut().enumerate() {
+        for (col, keys_on_col) in self.keys.iter().enumerate() {
+            for (row, key) in keys_on_col.iter().enumerate() {
                 let pos = KeyPos {
                     row: row as u8,
                     col: col as u8,
@@ -125,7 +133,9 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
                 }
             }
         }
-        key_watcher.watch().await
+        for sample in key_watcher.watch().await {
+            self.keys[usize::from(sample.pos.col)][usize::from(sample.pos.row)].changed_at = sample.changed_at;
+        }
     }
 }
 
