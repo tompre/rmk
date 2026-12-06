@@ -1,24 +1,16 @@
-//! Measurements for checking the PPI driver on hardware. None of this is needed for watching: the
-//! driver calls these hooks and logs a summary every `STATS_INTERVAL`.
+//! Measurements for checking the PPI driver on hardware, enabled by the `ppi_stats` feature. None of
+//! this is needed for watching: the driver calls these hooks and logs a summary every `STATS_INTERVAL`.
 
+use embassy_futures::select::Either3;
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{COUNTERS, EGU_UNKNOWN_KEY, MAX_SLOTS, RTC_CC_WINDOW_END, Slot};
+use super::{
+    COUNTERS, Counter, EGU_UNKNOWN_KEY, MAX_SLOTS, RTC_CC_WINDOW_END, Slot, TIMER_CC_CONFIRMED_ABSENCE, WindowClock,
+};
 
 /// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
-
-/// What ended a `PpiKeyWatcher::watch`.
-#[derive(Clone, Copy)]
-pub(super) enum Wake {
-    /// A press on an unwatched input pin.
-    Port,
-    /// A press deadline passed.
-    Deadline,
-    /// A counter compare or the EGU unknown-key event.
-    Interrupt,
-}
 
 /// Counters for checking the driver on hardware, logged and reset every `STATS_INTERVAL`.
 #[derive(Default)]
@@ -57,8 +49,9 @@ impl Stats {
         self.counts.press_restarts += 1;
     }
 
-    pub(super) fn record_restart(&mut self, waited: bool) {
-        self.counts.restart_waits += u32::from(waited);
+    /// Run before starting the clock: counts the starts that have to wait for its last STOP to settle.
+    pub(super) fn record_restart(&mut self, clock: &WindowClock) {
+        self.counts.restart_waits += u32::from(Instant::now() < clock.stopped_at + WindowClock::TASK_DELAY);
     }
 
     /// Run before stopping RTC2. A counter past CC1 means the PPI loop stalled until the 24-bit wrap.
@@ -70,14 +63,21 @@ impl Stats {
         }
     }
 
-    /// Account a `watch` that started at `slept_at`. Run before reading the counters back.
-    pub(super) fn record_sleep(&mut self, slept_at: Instant, wake: Wake, slots: &[Slot], output_pins: usize) {
+    /// Account a `watch` that started at `slept_at` and ended with `wake`: an interrupt, a press on an
+    /// unwatched input pin, or the press deadline. Run before reading the counters back.
+    pub(super) fn record_sleep<P>(
+        &mut self,
+        slept_at: Instant,
+        wake: Either3<(), P, ()>,
+        slots: &[Slot],
+        output_pins: usize,
+    ) {
         let counts = &mut self.counts;
         counts.watching[output_pins - 1] += Instant::now() - slept_at;
         match wake {
-            Wake::Port => counts.port_wakes += 1,
-            Wake::Deadline => counts.deadline_wakes += 1,
-            Wake::Interrupt => {
+            Either3::Second(_) => counts.port_wakes += 1,
+            Either3::Third(()) => counts.deadline_wakes += 1,
+            Either3::First(()) => {
                 let mut counters = COUNTERS.iter().zip(slots);
                 if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
                     counts.unknown_key_wakes += 1;
@@ -121,5 +121,12 @@ impl Stats {
         );
         self.since = now;
         self.counts = Counts::default();
+    }
+}
+
+impl Counter {
+    /// The key missed `DEBOUNCE_MS` cycles in a row: its release is confirmed.
+    fn hit_confirmed_absence(self) -> bool {
+        self.0.events_compare(TIMER_CC_CONFIRMED_ABSENCE).read() != 0
     }
 }

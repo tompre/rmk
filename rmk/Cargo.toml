@@ -130,6 +130,9 @@ st7796 = ["lcd_async"]
 ## Enable async matrix scanning
 async_matrix = []
 
+## Log the nRF52840 PPI matrix driver's wakes and watch times every 10 s, for checking it on hardware
+ppi_stats = []
+
 ## Use 1M PHY toward the host.
 ## The dongle link and the split link are unaffected: they always run at 2M.
 use_1m_phy = []

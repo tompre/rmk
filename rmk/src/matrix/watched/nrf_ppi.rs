@@ -23,7 +23,7 @@ use core::iter::once;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
-use embassy_futures::select::{Either3, select_array, select3};
+use embassy_futures::select::{select_array, select3};
 use embassy_nrf::gpio::{Input, InterruptHandler as GpioInterruptHandler, Level, Output, OutputDrive, Pin, Pull};
 use embassy_nrf::gpiote::GpiotePin;
 use embassy_nrf::interrupt::{Interrupt, InterruptExt, Priority};
@@ -39,8 +39,8 @@ use heapless::Vec;
 use super::{DEBOUNCE_MS, KeyWatcher, WatchedKey, WatchedMatrixDriver, WatcherFull};
 use crate::event::KeyPos;
 
+#[cfg(feature = "ppi_stats")]
 mod stats;
-use stats::{Stats, Wake};
 
 /// One counter per watched key.
 const COUNTERS: [Counter; 4] = [
@@ -101,7 +101,8 @@ pub struct PpiMatrixDriver<const ROW: usize, const COL: usize> {
     clock: WindowClock,
     /// The keys the current key watcher watches.
     slots: Vec<Slot, MAX_SLOTS>,
-    stats: Stats,
+    #[cfg(feature = "ppi_stats")]
+    stats: stats::Stats,
 }
 
 impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
@@ -130,7 +131,8 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
             col_pins,
             clock: WindowClock::new(),
             slots: Vec::new(),
-            stats: Stats::new(),
+            #[cfg(feature = "ppi_stats")]
+            stats: stats::Stats::new(),
         }
     }
 }
@@ -203,8 +205,9 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         // Output pins of unwatched keys stay HIGH, so a new press raises its input pin.
         let unwatched_high = HighOutputs::drive(&mut driver.col_pins, |col| !pins.outputs.contains(&(col as u8)));
         wiring.start_first_window();
+        #[cfg(feature = "ppi_stats")]
+        driver.stats.record_restart(&driver.clock);
         let clock = driver.clock.start(pins.outputs.len()).await;
-        driver.stats.record_restart(clock.waited);
 
         let slept_at = Instant::now();
         let interrupt = poll_fn(|cx| {
@@ -239,18 +242,15 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             Some(at) => Either::Left(Timer::at(at)),
             None => Either::Right(pending()),
         };
-        let wake = match select3(interrupt, unwatched_row_rise, deadline).await {
-            Either3::First(()) => Wake::Interrupt,
-            Either3::Second(_) => Wake::Port,
-            Either3::Third(()) => Wake::Deadline,
-        };
+        // Only the stats tell the wakes apart.
+        let _wake = select3(interrupt, unwatched_row_rise, deadline).await;
+        #[cfg(feature = "ppi_stats")]
         driver.stats.check_rtc();
         // Stop the loop before undoing the wiring it runs on. The counters keep their values.
         drop(clock);
         drop(wiring);
-        driver
-            .stats
-            .record_sleep(slept_at, wake, &driver.slots, pins.outputs.len());
+        #[cfg(feature = "ppi_stats")]
+        driver.stats.record_sleep(slept_at, _wake, &driver.slots, pins.outputs.len());
 
         // Read the counters back. The watched output pins are LOW again, the unwatched ones still HIGH, so an
         // input pin that reads high is held by an unwatched key, which hides the edges of the watched keys
@@ -268,6 +268,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
                 // A missed edge is a bounce, which restarts the press debounce, unless the input pin is
                 // masked.
                 WatchedKey::Pressing(_) if counter.hit_first_absence() && !masked => {
+                    #[cfg(feature = "ppi_stats")]
                     driver.stats.record_press_restart();
                     Some(DEBOUNCE_MS)
                 }
@@ -277,6 +278,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         });
         let time_left = time_left.collect::<Vec<_, MAX_SLOTS>>();
         drop(unwatched_high);
+        #[cfg(feature = "ppi_stats")]
         driver.stats.log_if_due();
         time_left
     }
@@ -557,11 +559,6 @@ impl Counter {
         self.0.events_compare(TIMER_CC_FIRST_ABSENCE).read() != 0
     }
 
-    /// The key missed `DEBOUNCE_THRESHOLD` cycles in a row: its release is confirmed.
-    fn hit_confirmed_absence(self) -> bool {
-        self.0.events_compare(TIMER_CC_CONFIRMED_ABSENCE).read() != 0
-    }
-
     fn arm(self, wake_on_first_absence: bool, wake_on_confirmed_absence: bool) {
         self.0.intenset().write(|w| {
             w.set_compare(TIMER_CC_FIRST_ABSENCE, wake_on_first_absence);
@@ -613,11 +610,10 @@ impl WindowClock {
         let window_ticks = CYCLE_TICKS / windows as u32;
         pac::RTC2.cc(RTC_CC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
         let settled_at = self.stopped_at + Self::TASK_DELAY;
-        let waited = Instant::now() < settled_at;
         Timer::at(settled_at).await;
         pac::RTC2.tasks_clear().write_value(1);
         pac::RTC2.tasks_start().write_value(1);
-        RunningClock { clock: self, waited }
+        RunningClock { clock: self }
     }
 }
 
@@ -625,8 +621,6 @@ impl WindowClock {
 #[must_use]
 struct RunningClock<'a> {
     clock: &'a mut WindowClock,
-    /// The start had to wait for the last STOP to settle.
-    waited: bool,
 }
 
 impl Drop for RunningClock<'_> {
