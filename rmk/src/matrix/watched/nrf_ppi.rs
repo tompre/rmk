@@ -35,8 +35,7 @@ use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 
-use super::{KeySet, KeyState, KeyWatcher, Millis, Sample, WatchedMatrixDriver};
-use crate::DEBOUNCE_THRESHOLD;
+use super::{DEBOUNCE_MS, KeySet, KeyState, KeyWatcher, Sample, WatchedMatrixDriver};
 use crate::event::KeyPos;
 
 mod stats;
@@ -54,8 +53,8 @@ const MAX_SLOTS: usize = COUNTERS.len();
 /// Counter value after one cycle without an input edge. A present cycle ends at 1 (CLEAR on the input
 /// edge, then COUNT at pulse end), so `n` absent cycles read `n + 1`.
 const FIRST_ABSENCE_COUNT: u32 = 2;
-/// Counter value after `DEBOUNCE_THRESHOLD` cycles without an input edge: the release is confirmed.
-const CONFIRMED_ABSENCE_COUNT: u32 = DEBOUNCE_THRESHOLD as u32 + 1;
+/// Counter value after `DEBOUNCE_MS` cycles without an input edge: the release is confirmed.
+const CONFIRMED_ABSENCE_COUNT: u32 = DEBOUNCE_MS as u32 + 1;
 const _: () = core::assert!(
     CONFIRMED_ABSENCE_COUNT > FIRST_ABSENCE_COUNT,
     "the PPI matrix needs a debounce time of at least 2 ms"
@@ -92,7 +91,7 @@ struct Slot {
     pos: KeyPos,
     pressed: bool,
     active: bool,
-    changed_at: Option<Millis>,
+    remaining: Option<u8>,
 }
 
 pub struct PpiMatrixDriver<const ROW: usize, const COL: usize> {
@@ -189,7 +188,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             pos,
             pressed: key.pressed(),
             active: key.active(),
-            changed_at: key.changed_at(),
+            remaining: key.remaining(),
         };
         if self.slots.push(slot).is_err() {
             return false;
@@ -204,10 +203,9 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
     }
 
     async fn watch(mut self) -> impl IntoIterator<Item = Sample> {
-        let now = Millis::now();
         for (counter, key) in COUNTERS.iter().zip(self.slots.iter()) {
             // A release debounce continues where it left off; a press debounce starts at "present".
-            let absent = key.changed_at.filter(|_| key.pressed).map_or(0, |at| now.since(at));
+            let absent = key.remaining.filter(|_| key.pressed).map_or(0, |left| DEBOUNCE_MS - left);
             counter.load_absent_cycles(absent.into());
         }
         for counter in &COUNTERS[self.slots.len()..] {
@@ -250,15 +248,13 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         }));
         // The hardware sees bounces but can't time a steady press, so wake when the earliest press
         // debounce ends.
-        let now = Millis::now();
         let press_debounce_end = self
             .slots
             .iter()
             .filter(|key| !key.pressed)
-            .filter_map(|key| key.changed_at)
-            .map(|at| DEBOUNCE_THRESHOLD.saturating_sub(now.since(at)))
+            .filter_map(|key| key.remaining)
             .min()
-            .map(|left| Instant::now() + Duration::from_millis(left.into()));
+            .map(|left| slept_at + Duration::from_millis(left.into()));
         let deadline = async {
             match press_debounce_end {
                 Some(at) => Timer::at(at).await,
@@ -281,19 +277,22 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         // Read the counters back. The watched output pins are LOW again, the unwatched ones still HIGH, so an
         // input pin that reads high is held by an unwatched key, which hides the edges of the watched keys
         // on it.
-        let now = Millis::now();
+        // Only the sleep counts, not the setup before it, so a press debounce never ends early.
+        let slept = slept_at.elapsed().as_millis().min(DEBOUNCE_MS.into()) as u8;
         for (counter, key) in COUNTERS.iter().zip(self.slots.iter_mut()) {
             if key.pressed {
                 // A cycle is about 1 ms. The CPU wakes on a confirmed release, so the count stays small.
                 let absent = counter.absent_cycles();
-                key.changed_at = (absent > 0).then(|| now.minus(absent as u16));
+                key.remaining = (absent > 0).then(|| (DEBOUNCE_MS as u32).saturating_sub(absent) as u8);
             } else {
                 // A missed edge is a bounce, which restarts the press debounce, unless the input pin is
                 // masked.
                 let masked = driver.row_pins[key.pos.row as usize].is_high();
                 if counter.hit_first_absence() && !masked {
-                    key.changed_at = Some(now);
+                    key.remaining = Some(DEBOUNCE_MS);
                     driver.stats.record_press_restart();
+                } else {
+                    key.remaining = key.remaining.map(|left| left.saturating_sub(slept));
                 }
             }
         }
@@ -303,7 +302,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             .iter()
             .map(|slot| Sample {
                 pos: slot.pos,
-                changed_at: slot.changed_at,
+                remaining: slot.remaining,
             })
             .collect::<Vec<Sample, MAX_SLOTS>>()
     }

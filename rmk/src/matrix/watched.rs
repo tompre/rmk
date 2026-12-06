@@ -2,10 +2,9 @@
 //! The driver samples the held keys in hardware and wakes the CPU only when a key may have changed,
 //! so the CPU doesn't wake every scan interval while keys are held.
 
-use core::num::NonZeroU16;
 use core::ops::{BitAnd, BitOr, BitXor, Not};
 
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Timer;
 
 use crate::DEBOUNCE_THRESHOLD;
 use crate::core_traits::Runnable;
@@ -14,19 +13,23 @@ use crate::event::{KeyPos, KeyboardEvent, publish_event_async};
 #[cfg(feature = "nrf52840")]
 pub mod nrf_ppi;
 
-const SCAN_INTERVAL: Duration = Duration::from_micros(crate::MATRIX_SCAN_INTERVAL_US as u64);
+/// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
+/// much latency.
+const DEBOUNCE_MS: u8 = {
+    assert!(DEBOUNCE_THRESHOLD <= u8::MAX as u16, "the debounce time must be at most 255 ms");
+    DEBOUNCE_THRESHOLD as u8
+};
 
-/// The debounce state of one key, as a [`KeyWatcher`] gets it. A debouncing key holds when it started to
-/// read differently from its reported state, and changes once that is `DEBOUNCE_THRESHOLD` ms ago, as in
-/// `DefaultDebouncer`.
+/// The debounce state of one key, as a [`KeyWatcher`] gets it. A debouncing key holds the milliseconds
+/// left until it changes to the state it reads, as in `DefaultDebouncer`.
 #[derive(Clone, Copy)]
 pub enum KeyState {
     Released,
-    /// Reported released, reads pressed since the time: its press debounces.
-    Pressing(Millis),
+    /// Reported released, reads pressed: its press debounces.
+    Pressing(u8),
     Pressed,
-    /// Reported pressed, reads released since the time: its release debounces.
-    Releasing(Millis),
+    /// Reported pressed, reads released: its release debounces.
+    Releasing(u8),
 }
 
 impl KeyState {
@@ -40,38 +43,12 @@ impl KeyState {
         matches!(self, Self::Pressing(_) | Self::Pressed)
     }
 
-    /// When the key started to read differently from its reported state.
-    pub fn changed_at(&self) -> Option<Millis> {
+    /// The milliseconds left of the key's debounce.
+    pub fn remaining(&self) -> Option<u8> {
         match self {
-            Self::Pressing(at) | Self::Releasing(at) => Some(*at),
+            Self::Pressing(ms) | Self::Releasing(ms) => Some(*ms),
             Self::Released | Self::Pressed => None,
         }
-    }
-}
-
-/// A time in milliseconds that wraps every ~65 s, as in `DefaultDebouncer`. It is never 0, so a
-/// [`KeyState`] holding one fits in 4 bytes. It times only debounces, which end long before a wrap.
-#[derive(Clone, Copy)]
-pub struct Millis(NonZeroU16);
-
-impl Millis {
-    pub fn now() -> Self {
-        Self::new(Instant::now().as_millis() as u16)
-    }
-
-    /// `ms` milliseconds before `self`.
-    pub fn minus(self, ms: u16) -> Self {
-        Self::new(self.0.get().wrapping_sub(ms))
-    }
-
-    /// Milliseconds from `earlier` to `self`.
-    pub fn since(self, earlier: Self) -> u16 {
-        self.0.get().wrapping_sub(earlier.0.get())
-    }
-
-    /// Takes 0 as 1, which puts a debounce 1 ms off once per wrap.
-    fn new(ms: u16) -> Self {
-        Self(NonZeroU16::new(ms).unwrap_or(NonZeroU16::MIN))
     }
 }
 
@@ -151,35 +128,24 @@ impl<const ROW: usize, const WORDS: usize> Not for KeySet<ROW, WORDS> {
     }
 }
 
-/// Bits a debounce time up to `DEBOUNCE_THRESHOLD` ms needs.
-const TIMER_BITS: usize = (u16::BITS - DEBOUNCE_THRESHOLD.leading_zeros()) as usize;
+/// Bits a debounce time up to `DEBOUNCE_MS` needs.
+const TIMER_BITS: usize = (u8::BITS - DEBOUNCE_MS.leading_zeros()) as usize;
 
-/// A countdown of the debounce time left for every key, which runs out after `DEBOUNCE_THRESHOLD` ms.
-/// Only the keys that debounce use theirs.
-pub struct DebounceTimers<const ROW: usize, const WORDS: usize> {
-    /// The remaining milliseconds of every key, sliced into bits: bit `b` of a key's time is in
-    /// `planes[b]`, so all keys count down together.
-    planes: [KeySet<ROW, WORDS>; TIMER_BITS],
-    /// When the timers last counted down.
-    counted_at: Millis,
-}
+/// A countdown of the debounce time left for every key, which runs out after `DEBOUNCE_MS`. Only the keys
+/// that debounce use theirs. The remaining milliseconds are sliced into bits: bit `b` of a key's time is in
+/// plane `b`, so all keys count down together.
+pub struct DebounceTimers<const ROW: usize, const WORDS: usize>([KeySet<ROW, WORDS>; TIMER_BITS]);
 
 impl<const ROW: usize, const WORDS: usize> DebounceTimers<ROW, WORDS> {
-    fn new() -> Self {
-        Self {
-            planes: [KeySet::EMPTY; TIMER_BITS],
-            counted_at: Millis::now(),
-        }
-    }
+    const STOPPED: Self = Self([KeySet::EMPTY; TIMER_BITS]);
 
-    /// Count every timer down by the time since the last count, stopping at zero.
-    fn count_to(&mut self, now: Millis) {
-        // Every timer runs out within `DEBOUNCE_THRESHOLD` ms, so the elapsed time fits the timers.
-        let elapsed = now.since(self.counted_at).min(DEBOUNCE_THRESHOLD);
-        self.counted_at = now;
+    /// Count every timer down by `ms`, stopping at zero.
+    fn count_down(&mut self, ms: u8) {
+        // Every timer runs out within `DEBOUNCE_MS`, so the elapsed time fits the timers.
+        let elapsed = ms.min(DEBOUNCE_MS);
         // Subtract like on paper, from the lowest bit up, for all keys at once.
         let mut borrow = KeySet::EMPTY;
-        for (b, plane) in self.planes.iter_mut().enumerate() {
+        for (b, plane) in self.0.iter_mut().enumerate() {
             let subtrahend = if elapsed >> b & 1 == 1 {
                 KeySet::ALL
             } else {
@@ -190,23 +156,20 @@ impl<const ROW: usize, const WORDS: usize> DebounceTimers<ROW, WORDS> {
             borrow = (!minuend & (subtrahend | borrow)) | (subtrahend & borrow);
         }
         // A borrow out of the top bit means the timer would go below zero.
-        for plane in &mut self.planes {
+        for plane in &mut self.0 {
             *plane = *plane & !borrow;
         }
     }
 
     /// The keys whose timer is zero.
     fn run_out(&self) -> KeySet<ROW, WORDS> {
-        !self
-            .planes
-            .iter()
-            .fold(KeySet::EMPTY, |running, &plane| running | plane)
+        !self.0.iter().fold(KeySet::EMPTY, |running, &plane| running | plane)
     }
 
-    /// Start the timers of `keys` at `DEBOUNCE_THRESHOLD` ms.
+    /// Start the timers of `keys` at `DEBOUNCE_MS`.
     fn start(&mut self, keys: KeySet<ROW, WORDS>) {
-        for (b, plane) in self.planes.iter_mut().enumerate() {
-            *plane = if DEBOUNCE_THRESHOLD >> b & 1 == 1 {
+        for (b, plane) in self.0.iter_mut().enumerate() {
+            *plane = if DEBOUNCE_MS >> b & 1 == 1 {
                 *plane | keys
             } else {
                 *plane & !keys
@@ -214,18 +177,14 @@ impl<const ROW: usize, const WORDS: usize> DebounceTimers<ROW, WORDS> {
         }
     }
 
-    /// When the key's timer started.
-    fn started_at(&self, pos: KeyPos) -> Millis {
-        let remaining =
-            (self.planes.iter().enumerate()).fold(0, |ms, (b, plane)| ms | (plane.contains(pos) as u16) << b);
-        self.counted_at.minus(DEBOUNCE_THRESHOLD - remaining)
+    fn remaining(&self, pos: KeyPos) -> u8 {
+        (self.0.iter().enumerate()).fold(0, |ms, (b, plane)| ms | (plane.contains(pos) as u8) << b)
     }
 
-    /// Restart the key's timer as if it started at `at`, which is no later than the last count.
-    fn start_at(&mut self, pos: KeyPos, at: Millis) {
-        let remaining = DEBOUNCE_THRESHOLD.saturating_sub(self.counted_at.since(at));
-        for (b, plane) in self.planes.iter_mut().enumerate() {
-            plane.set(pos, remaining >> b & 1 == 1);
+    fn set_remaining(&mut self, pos: KeyPos, ms: u8) {
+        let ms = ms.min(DEBOUNCE_MS);
+        for (b, plane) in self.0.iter_mut().enumerate() {
+            plane.set(pos, ms >> b & 1 == 1);
         }
     }
 }
@@ -263,8 +222,9 @@ pub trait KeyWatcher {
 /// decides when a key changes.
 pub struct Sample {
     pub pos: KeyPos,
-    /// When the key started to read differently from its reported state, as in [`KeyState`].
-    pub changed_at: Option<Millis>,
+    /// The milliseconds left of the key's debounce, as in [`KeyState`], or `None` if it reads its
+    /// reported state.
+    pub remaining: Option<u8>,
 }
 
 /// `WORDS` must hold `ROW * COL` bits, one per key.
@@ -304,15 +264,14 @@ impl<
             driver,
             pressed: KeySet::EMPTY,
             active: KeySet::EMPTY,
-            timers: DebounceTimers::new(),
+            timers: DebounceTimers::STOPPED,
         }
     }
 
     /// Debounce every key on its new reading like `DefaultDebouncer`: a key changes once it has read
-    /// differently from its reported state for `DEBOUNCE_THRESHOLD` ms.
+    /// differently from its reported state for `DEBOUNCE_MS`.
     async fn debounce(&mut self, key_active: KeySet<ROW, WORDS>) {
-        self.timers.count_to(Millis::now());
-        // A debounce ends once it has run for `DEBOUNCE_THRESHOLD` ms, even if this reading went back:
+        // A debounce ends once its timer runs out, even if this reading went back:
         // the key watcher may have ended it while the CPU slept, before this reading.
         let ended = (self.pressed ^ self.active) & self.timers.run_out();
         self.pressed = self.pressed ^ ended;
@@ -339,20 +298,22 @@ impl<
         for pos in watched.iter() {
             let key = match (self.pressed.contains(pos), self.active.contains(pos)) {
                 (false, false) => KeyState::Released,
-                (false, true) => KeyState::Pressing(self.timers.started_at(pos)),
+                (false, true) => KeyState::Pressing(self.timers.remaining(pos)),
                 (true, true) => KeyState::Pressed,
-                (true, false) => KeyState::Releasing(self.timers.started_at(pos)),
+                (true, false) => KeyState::Releasing(self.timers.remaining(pos)),
             };
             if !key_watcher.add(pos, &key) {
-                return Timer::after(SCAN_INTERVAL).await;
+                // The timers count whole milliseconds. Counting the least time slept only delays a
+                // debounce, it never ends one early.
+                Timer::after_millis(1).await;
+                return self.timers.count_down(1);
             }
         }
-        let samples = key_watcher.watch().await;
-        self.timers.count_to(Millis::now());
-        for Sample { pos, changed_at } in samples {
-            self.active.set(pos, self.pressed.contains(pos) != changed_at.is_some());
-            if let Some(at) = changed_at {
-                self.timers.start_at(pos, at);
+        // Every debouncing key is watched, so the samples set every timer in use.
+        for Sample { pos, remaining } in key_watcher.watch().await {
+            self.active.set(pos, self.pressed.contains(pos) != remaining.is_some());
+            if let Some(ms) = remaining {
+                self.timers.set_remaining(pos, ms);
             }
         }
     }
@@ -383,46 +344,42 @@ mod tests {
     const A: KeyPos = KeyPos { row: 1, col: 2 };
     const B: KeyPos = KeyPos { row: 3, col: 4 };
 
-    fn timers_at(ms: u16) -> DebounceTimers<4, 1> {
-        DebounceTimers {
-            planes: [KeySet::EMPTY; TIMER_BITS],
-            counted_at: Millis::new(ms),
-        }
+    fn timers_started_for(pos: KeyPos) -> DebounceTimers<4, 1> {
+        let mut timers = DebounceTimers::STOPPED;
+        let mut keys = KeySet::EMPTY;
+        keys.set(pos, true);
+        timers.start(keys);
+        timers
     }
 
     #[test]
-    fn timer_runs_out_after_the_debounce_threshold_and_stays_out() {
-        let mut timers = timers_at(100);
-        let mut keys = KeySet::EMPTY;
-        keys.set(A, true);
-        timers.start(keys);
-        timers.count_to(Millis::new(100 + DEBOUNCE_THRESHOLD - 1));
+    fn timer_runs_out_after_the_debounce_time_and_stays_out() {
+        let mut timers = timers_started_for(A);
+        assert_eq!(timers.remaining(A), DEBOUNCE_MS);
+        timers.count_down(DEBOUNCE_MS - 1);
         assert!(!timers.run_out().contains(A));
-        assert_eq!(timers.started_at(A).since(Millis::new(100)), 0);
-        timers.count_to(Millis::new(100 + DEBOUNCE_THRESHOLD));
+        assert_eq!(timers.remaining(A), 1);
+        timers.count_down(1);
         assert!(timers.run_out().contains(A));
-        timers.count_to(Millis::new(5000));
+        timers.count_down(DEBOUNCE_MS);
         assert!(timers.run_out().contains(A));
     }
 
     #[test]
     fn timer_runs_out_after_a_long_sleep() {
-        let mut timers = timers_at(100);
-        let mut keys = KeySet::EMPTY;
-        keys.set(A, true);
-        timers.start(keys);
-        timers.count_to(Millis::new(100 + 3 * DEBOUNCE_THRESHOLD));
+        let mut timers = timers_started_for(A);
+        timers.count_down(u8::MAX);
         assert!(timers.run_out().contains(A));
     }
 
     #[test]
-    fn timer_started_in_the_past_counts_from_then() {
-        let mut timers = timers_at(100);
-        timers.start_at(B, Millis::new(95));
-        assert_eq!(timers.started_at(B).since(Millis::new(95)), 0);
-        timers.count_to(Millis::new(95 + DEBOUNCE_THRESHOLD - 1));
+    fn timer_set_to_a_remaining_time_counts_down_from_it() {
+        let mut timers = timers_started_for(A);
+        timers.set_remaining(B, 5);
+        timers.count_down(4);
         assert!(!timers.run_out().contains(B));
-        timers.count_to(Millis::new(95 + DEBOUNCE_THRESHOLD));
+        assert_eq!(timers.remaining(A), DEBOUNCE_MS - 4);
+        timers.count_down(1);
         assert!(timers.run_out().contains(B));
     }
 
