@@ -79,20 +79,18 @@ impl KeyState {
 struct KeyStates<const ROW: usize, const COL: usize>([[KeyState; ROW]; COL]);
 
 impl<const ROW: usize, const COL: usize> KeyStates<ROW, COL> {
-    /// A key that isn't released is debouncing or held.
-    fn any_needs_watching(&self) -> bool {
-        self.0.iter().flatten().any(|key| key.active() || key.debouncing())
-    }
-
+    /// The keys that aren't released: they debounce or are held.
     fn needing_watch(&self) -> impl Iterator<Item = (KeyPos, WatchedKey)> + '_ {
-        self.iter().filter_map(|(pos, key)| {
-            let watched = match (key.pressed(), key.time_left()) {
-                (false, None) => return None,
-                (false, Some(ms)) => WatchedKey::Pressing(ms),
-                (true, None) => WatchedKey::Held,
-                (true, Some(ms)) => WatchedKey::Releasing(ms),
-            };
-            Some((pos, watched))
+        self.0.iter().enumerate().flat_map(|(col, keys)| {
+            keys.iter().enumerate().filter_map(move |(row, key)| {
+                let watched = match (key.pressed(), key.time_left()) {
+                    (false, None) => return None,
+                    (false, Some(ms)) => WatchedKey::Pressing(ms),
+                    (true, None) => WatchedKey::Held,
+                    (true, Some(ms)) => WatchedKey::Releasing(ms),
+                };
+                Some((Self::pos(row, col), watched))
+            })
         })
     }
 
@@ -126,12 +124,6 @@ impl<const ROW: usize, const COL: usize> KeyStates<ROW, COL> {
     fn update(&mut self, pos: KeyPos, time_left: Option<u8>) {
         let key = &mut self.0[pos.col as usize][pos.row as usize];
         *key = key.with_time_left(time_left);
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (KeyPos, KeyState)> + '_ {
-        self.0.iter().enumerate().flat_map(|(col, keys)| {
-            keys.iter().enumerate().map(move |(row, key)| (Self::pos(row, col), *key))
-        })
     }
 
     fn iter_mut(&mut self) -> impl Iterator<Item = (KeyPos, &mut KeyState)> + '_ {
@@ -230,7 +222,7 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
     /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
     /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
     async fn wait(&mut self) {
-        if !self.keys.any_needs_watching() {
+        if self.keys.needing_watch().next().is_none() {
             return self.driver.wait_for_any_key().await;
         }
         let added = (self.keys.needing_watch()).try_fold(self.driver.key_watcher(), |watcher, (pos, key)| {
