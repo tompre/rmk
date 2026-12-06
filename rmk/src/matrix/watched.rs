@@ -53,11 +53,13 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
         Self: 'a;
 }
 
+/// The hardware can't watch a key together with the keys added so far.
+pub struct KeyWatcherFull;
+
 /// Debounces the keys added to it in hardware while the CPU sleeps.
 pub trait KeyWatcher<'a> {
-    /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
-    /// the keys added so far.
-    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> bool;
+    /// Add a key with its debounce state.
+    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> Result<(), KeyWatcherFull>;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
     /// watched key may have changed or a new key is pressed. Then write what the hardware sampled into
@@ -114,18 +116,25 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
             return self.driver.wait_for_any_key().await;
         }
         let mut key_watcher = self.driver.key_watcher();
-        for (col, keys_on_col) in self.keys.iter_mut().enumerate() {
-            for (row, key) in keys_on_col.iter_mut().enumerate() {
-                let pos = KeyPos {
-                    row: row as u8,
-                    col: col as u8,
-                };
-                if key.needs_watching() && !key_watcher.add(pos, key) {
-                    return Timer::after(SCAN_INTERVAL).await;
-                }
-            }
+        let added = self
+            .keys
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(col, keys_on_col)| {
+                keys_on_col.iter_mut().enumerate().map(move |(row, key)| {
+                    let pos = KeyPos {
+                        row: row as u8,
+                        col: col as u8,
+                    };
+                    (pos, key)
+                })
+            })
+            .filter(|(_, key)| key.needs_watching())
+            .try_for_each(|(pos, key)| key_watcher.add(pos, key));
+        match added {
+            Ok(()) => key_watcher.watch().await,
+            Err(KeyWatcherFull) => Timer::after(SCAN_INTERVAL).await,
         }
-        key_watcher.watch().await
     }
 }
 
