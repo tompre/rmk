@@ -286,12 +286,13 @@ impl<
     /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
     /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
     async fn wait(&mut self) {
-        if self.keys.needing_watch().next().is_none() {
-            return self.driver.wait_for_any_key().await;
-        }
-        let added = (self.keys.needing_watch()).try_fold(self.driver.key_watcher(), |watcher, (pos, key)| {
-            watcher.add(pos, key)
-        });
+        let added = {
+            let mut keys = self.keys.needing_watch().peekable();
+            if keys.peek().is_none() {
+                return self.driver.wait_for_any_key().await;
+            }
+            keys.try_fold(self.driver.key_watcher(), |watcher, (pos, key)| watcher.add(pos, key))
+        };
         let Ok(key_watcher) = added else {
             // The time left counts whole milliseconds. Counting the least time slept only delays a
             // debounce, it never ends one early.
