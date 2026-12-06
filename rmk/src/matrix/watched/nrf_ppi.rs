@@ -169,8 +169,6 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
         PpiKeyWatcher {
             driver: self,
             slots: Vec::new(),
-            pins: SlotPins::default(),
-            plan: LinkPlan::default(),
         }
     }
 }
@@ -179,10 +177,6 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
 pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
     driver: &'a mut PpiMatrixDriver<ROW, COL>,
     slots: Vec<Slot, MAX_SLOTS>,
-    /// The pins the slots use.
-    pins: SlotPins,
-    /// The PPI loop for the slots.
-    plan: LinkPlan,
 }
 
 impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, COL> {
@@ -196,13 +190,12 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         if self.slots.push(slot).is_err() {
             return false;
         }
-        let pins = SlotPins::of(&self.slots);
-        let Some(plan) = LinkPlan::for_slots(&self.slots, &pins) else {
+        // Only check that the links fit. `watch` plans them again, so the plan isn't kept for the whole
+        // watch.
+        if LinkPlan::for_slots(&self.slots, &SlotPins::of(&self.slots)).is_none() {
             self.slots.pop();
             return false;
-        };
-        self.pins = pins;
-        self.plan = plan;
+        }
         true
     }
 
@@ -219,11 +212,15 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
 
         // Each step below returns a guard that undoes it on drop, also when this future is cancelled.
         let driver = &mut *self.driver;
-        let wiring = PpiWiring::connect(&driver.col_pins, &driver.row_pins, &self.slots, &self.pins, &self.plan);
+        let pins = SlotPins::of(&self.slots);
+        // `add` kept only keys whose links fit. If they didn't, the matrix would just scan again.
+        let Some(wiring) = PpiWiring::connect(&driver.col_pins, &driver.row_pins, &self.slots, &pins) else {
+            return Vec::new();
+        };
         // Output pins of unwatched keys stay HIGH, so a new press raises its input pin.
-        let unwatched_high = HighOutputs::drive(&mut driver.col_pins, |col| !self.pins.outputs.contains(&col));
+        let unwatched_high = HighOutputs::drive(&mut driver.col_pins, |col| !pins.outputs.contains(&col));
         wiring.start_first_window();
-        let clock = driver.clock.start(self.pins.outputs.len()).await;
+        let clock = driver.clock.start(pins.outputs.len()).await;
         driver.stats.record_restart(clock.waited);
 
         let slept_at = Instant::now();
@@ -238,7 +235,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         // Watched input pins pulse every cycle, so only the others can wait on the PORT event.
         let mut rows = 0..ROW;
         let unwatched_row_rise = select_array(driver.row_pins.each_mut().map(|row_pin| {
-            let watched = rows.next().is_some_and(|row| self.pins.inputs.contains(&row));
+            let watched = rows.next().is_some_and(|row| pins.inputs.contains(&row));
             async move {
                 if watched {
                     pending().await
@@ -275,7 +272,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         drop(wiring);
         driver
             .stats
-            .record_sleep(slept_at, wake, &self.slots, self.pins.outputs.len());
+            .record_sleep(slept_at, wake, &self.slots, pins.outputs.len());
 
         // Read the counters back. The watched output pins are LOW again, the unwatched ones still HIGH, so an
         // input pin that reads high is held by an unwatched key, which hides the edges of the watched keys
@@ -352,6 +349,9 @@ impl PpiEvent {
 struct PpiTask(u32);
 
 impl PpiTask {
+    /// No task: a channel's fork with this does nothing.
+    const NONE: Self = Self(0);
+
     fn of<T: Copy, A: pac::common::Access>(reg: pac::common::Reg<T, A>) -> Self {
         Self(reg.as_ptr() as u32)
     }
@@ -363,12 +363,11 @@ impl PpiTask {
 struct Link {
     event: PpiEvent,
     task: PpiTask,
-    fork: Option<PpiTask>,
-    window: Option<usize>,
+    fork: PpiTask,
+    window: Option<u8>,
 }
 
 /// The links that make up the PPI loop for the slots, one PPI channel each.
-#[derive(Default)]
 struct LinkPlan(Vec<Link, FREE_PPI_CHANNELS>);
 
 impl LinkPlan {
@@ -386,10 +385,10 @@ impl LinkPlan {
 
         // Window end: start the next window and restart RTC2. RTC events are synchronised from the 32 kHz
         // domain, so the group chain runs on an EGU event instead.
-        link(window_end, start_next_window, Some(PpiTask::of(rtc.tasks_clear())), None)?;
+        link(window_end, start_next_window, PpiTask::of(rtc.tasks_clear()), None)?;
 
         for (g, &col) in pins.outputs.iter().enumerate() {
-            let window = Some(g);
+            let window = Some(g as u8);
 
             // Pulse end: drive the output pin LOW and COUNT every watched key on it. An input edge earlier in
             // the window has already cleared a present key's counter, so COUNT leaves it at 1.
@@ -403,19 +402,19 @@ impl LinkPlan {
                 )
                 .collect();
             for tasks in pulse_end_tasks.chunks(2) {
-                link(pulse_end, tasks[0], tasks.get(1).copied(), window)?;
+                link(pulse_end, tasks[0], tasks.get(1).copied().unwrap_or(PpiTask::NONE), window)?;
             }
 
             // Next window: hand over to the next output pin. A group's channels don't fire on the event that
             // enables them (hardware assumption H1).
             if pins.outputs.len() == 1 {
-                link(next_window, PpiTask::of(gpiote.tasks_set(g)), None, window)?;
+                link(next_window, PpiTask::of(gpiote.tasks_set(g)), PpiTask::NONE, window)?;
             } else {
                 let next = (g + 1) % pins.outputs.len();
                 let set_next_pin = PpiTask::of(gpiote.tasks_set(next));
                 let enable_next_window = PpiTask::of(ppi.tasks_chg(next).en());
-                link(next_window, set_next_pin, Some(enable_next_window), window)?;
-                link(next_window, PpiTask::of(ppi.tasks_chg(g).dis()), None, window)?;
+                link(next_window, set_next_pin, enable_next_window, window)?;
+                link(next_window, PpiTask::of(ppi.tasks_chg(g).dis()), PpiTask::NONE, window)?;
             }
 
             // Input edges: CLEAR the counter of the key that reads pressed at this output and input pin. Any
@@ -431,7 +430,7 @@ impl LinkPlan {
                     Some((counter, key)) if key.active => counter.clear_task(),
                     _ => wake_on_unknown_key,
                 };
-                link(edge, task, None, window)?;
+                link(edge, task, PpiTask::NONE, window)?;
             }
         }
         Some(Self(links))
@@ -443,9 +442,9 @@ impl LinkPlan {
         for (ch, link) in self.0.iter().enumerate() {
             ppi.ch(ch).eep().write_value(link.event.0);
             ppi.ch(ch).tep().write_value(link.task.0);
-            ppi.fork(ch).tep().write_value(link.fork.map_or(0, |task| task.0));
+            ppi.fork(ch).tep().write_value(link.fork.0);
             match link.window {
-                Some(g) => ppi.chg(g).modify(|w| w.set_ch(ch, true)),
+                Some(g) => ppi.chg(g.into()).modify(|w| w.set_ch(ch, true)),
                 None => ppi.chenset().write(|w| w.set_ch(ch, true)),
             }
         }
@@ -514,14 +513,16 @@ struct PpiWiring {
 }
 
 impl PpiWiring {
+    /// Wire the loop for the slots, or return `None` if its links don't fit the PPI.
     fn connect<const ROW: usize, const COL: usize>(
         col_pins: &[PpiOutputPin; COL],
         row_pins: &[PpiInputPin; ROW],
         slots: &[Slot],
         pins: &SlotPins,
-        plan: &LinkPlan,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        // The plan lives only until it is written into the PPI.
+        let plan = LinkPlan::for_slots(slots, pins)?;
+        Some(Self {
             outputs: pins
                 .outputs
                 .iter()
@@ -536,7 +537,7 @@ impl PpiWiring {
                 .collect(),
             links: plan.connect(),
             _wakes: ArmedWakes::arm(slots),
-        }
+        })
     }
 
     /// Start the first window by hand: the PPI loop starts every later window from the one before.
