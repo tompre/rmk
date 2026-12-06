@@ -2,6 +2,8 @@
 //! The driver samples the held keys in hardware and wakes the CPU only when a key may have changed,
 //! so the CPU doesn't wake every scan interval while keys are held.
 
+use core::num::NonZeroU16;
+
 use embassy_time::{Duration, Instant, Timer};
 
 use crate::DEBOUNCE_THRESHOLD;
@@ -11,25 +13,69 @@ use crate::event::{KeyPos, KeyboardEvent, publish_event_async};
 #[cfg(feature = "nrf52840")]
 pub mod nrf_ppi;
 
-const DEBOUNCE_TIME: Duration = Duration::from_millis(DEBOUNCE_THRESHOLD as u64);
 const SCAN_INTERVAL: Duration = Duration::from_micros(crate::MATRIX_SCAN_INTERVAL_US as u64);
 
-/// The debounce state of one key.
+/// The debounce state of one key. A debouncing key holds when it started to read differently from its
+/// reported state, and changes once that is `DEBOUNCE_THRESHOLD` ms ago, as in `DefaultDebouncer`.
 #[derive(Clone, Copy, Default)]
-pub struct KeyState {
-    /// Reported pressed.
-    pub pressed: bool,
-    /// Read active at the last scan.
-    pub active: bool,
-    /// When the key started to read differently from `pressed`, as in `DefaultDebouncer`. The key
-    /// changes once this is `DEBOUNCE_TIME` ago.
-    pub changed_at: Option<Instant>,
+pub enum KeyState {
+    #[default]
+    Released,
+    /// Reported released, reads pressed since the time: its press debounces.
+    Pressing(Millis),
+    Pressed,
+    /// Reported pressed, reads released since the time: its release debounces.
+    Releasing(Millis),
 }
 
 impl KeyState {
-    /// A key that is active or reported pressed is debouncing or may start to.
+    /// Reported pressed.
+    pub fn pressed(&self) -> bool {
+        matches!(self, Self::Pressed | Self::Releasing(_))
+    }
+
+    /// Read pressed at the last scan.
+    pub fn active(&self) -> bool {
+        matches!(self, Self::Pressing(_) | Self::Pressed)
+    }
+
+    /// When the key started to read differently from its reported state.
+    pub fn changed_at(&self) -> Option<Millis> {
+        match self {
+            Self::Pressing(at) | Self::Releasing(at) => Some(*at),
+            Self::Released | Self::Pressed => None,
+        }
+    }
+
+    /// A key that isn't released is debouncing or held.
     pub fn needs_watching(&self) -> bool {
-        self.active || self.pressed
+        !matches!(self, Self::Released)
+    }
+}
+
+/// A time in milliseconds that wraps every ~65 s, as in `DefaultDebouncer`. It is never 0, so a
+/// [`KeyState`] holding one fits in 4 bytes. It times only debounces, which end long before a wrap.
+#[derive(Clone, Copy)]
+pub struct Millis(NonZeroU16);
+
+impl Millis {
+    pub fn now() -> Self {
+        Self::new(Instant::now().as_millis() as u16)
+    }
+
+    /// `ms` milliseconds before `self`.
+    pub fn minus(self, ms: u16) -> Self {
+        Self::new(self.0.get().wrapping_sub(ms))
+    }
+
+    /// Milliseconds from `earlier` to `self`.
+    pub fn since(self, earlier: Self) -> u16 {
+        self.0.get().wrapping_sub(earlier.0.get())
+    }
+
+    /// Takes 0 as 1, which puts a debounce 1 ms off once per wrap.
+    fn new(ms: u16) -> Self {
+        Self(NonZeroU16::new(ms).unwrap_or(NonZeroU16::MIN))
     }
 }
 
@@ -67,7 +113,7 @@ pub trait KeyWatcher {
 pub struct Sample {
     pub pos: KeyPos,
     /// When the key started to read differently from its reported state, as in [`KeyState`].
-    pub changed_at: Option<Instant>,
+    pub changed_at: Option<Millis>,
 }
 
 pub struct WatchedMatrix<D, const ROW: usize, const COL: usize, const ROW_OFFSET: usize = 0, const COL_OFFSET: usize = 0>
@@ -88,28 +134,31 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
     }
 
     /// Debounce every key on its new reading like `DefaultDebouncer`: a key changes once it has read
-    /// differently from its reported state for `DEBOUNCE_TIME`.
+    /// differently from its reported state for `DEBOUNCE_THRESHOLD` ms.
     async fn debounce(&mut self, key_active: &[[bool; ROW]; COL]) {
-        let now = Instant::now();
+        let now = Millis::now();
         for col in 0..COL {
             for row in 0..ROW {
                 let key = &mut self.keys[col][row];
-                key.active = key_active[col][row];
-                // The key has read differently from `pressed` since `changed_at`. Once that lasted
-                // `DEBOUNCE_TIME`, the key changes, even if this reading went back: the key watcher
-                // may have ended the debounce while the CPU slept, before this reading.
-                if key.changed_at.is_some_and(|at| now - at >= DEBOUNCE_TIME) {
-                    key.pressed = !key.pressed;
-                    key.changed_at = None;
-                    let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, key.pressed);
+                // A debounce ends once it has run for `DEBOUNCE_THRESHOLD` ms, even if this reading
+                // went back: the key watcher may have ended it while the CPU slept, before this reading.
+                if key.changed_at().is_some_and(|at| now.since(at) >= DEBOUNCE_THRESHOLD) {
+                    *key = if key.pressed() {
+                        KeyState::Released
+                    } else {
+                        KeyState::Pressed
+                    };
+                    let event = KeyboardEvent::key((row + ROW_OFFSET) as u8, (col + COL_OFFSET) as u8, key.pressed());
                     publish_event_async(event).await;
                 }
-                // A reading that differs from the new state starts a new debounce.
-                if key.active == key.pressed {
-                    key.changed_at = None;
-                } else {
-                    key.changed_at.get_or_insert(now);
-                }
+                // A reading that differs from the reported state starts a debounce, one that matches ends it.
+                *key = match (*key, key_active[col][row]) {
+                    (KeyState::Released | KeyState::Pressing(_), false) => KeyState::Released,
+                    (KeyState::Released, true) => KeyState::Pressing(now),
+                    (KeyState::Pressed | KeyState::Releasing(_), true) => KeyState::Pressed,
+                    (KeyState::Pressed, false) => KeyState::Releasing(now),
+                    (debouncing, _) => debouncing,
+                };
             }
         }
     }
@@ -133,7 +182,13 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
             }
         }
         for Sample { pos, changed_at } in key_watcher.watch().await {
-            self.keys[pos.col as usize][pos.row as usize].changed_at = changed_at;
+            let key = &mut self.keys[pos.col as usize][pos.row as usize];
+            *key = match (key.pressed(), changed_at) {
+                (false, None) => KeyState::Released,
+                (false, Some(at)) => KeyState::Pressing(at),
+                (true, None) => KeyState::Pressed,
+                (true, Some(at)) => KeyState::Releasing(at),
+            };
         }
     }
 }
