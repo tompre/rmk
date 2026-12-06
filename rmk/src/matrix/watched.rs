@@ -16,7 +16,10 @@ pub mod nrf_ppi;
 /// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
 /// much latency.
 const DEBOUNCE_MS: u8 = {
-    assert!(DEBOUNCE_THRESHOLD <= u8::MAX as u16, "the debounce time must be at most 255 ms");
+    assert!(
+        DEBOUNCE_THRESHOLD <= u8::MAX as u16,
+        "the debounce time must be at most 255 ms"
+    );
     DEBOUNCE_THRESHOLD as u8
 };
 
@@ -189,6 +192,71 @@ impl<const ROW: usize, const WORDS: usize> DebounceTimers<ROW, WORDS> {
     }
 }
 
+/// The debounce state of every key, as `DefaultDebouncer` keeps it: a key changes once it has read
+/// differently from its reported state for `DEBOUNCE_MS`.
+pub struct KeyStates<const ROW: usize, const WORDS: usize> {
+    /// The keys reported pressed.
+    pressed: KeySet<ROW, WORDS>,
+    /// The keys read pressed at the last scan. A key in only one of `pressed` and `active` debounces.
+    active: KeySet<ROW, WORDS>,
+    timers: DebounceTimers<ROW, WORDS>,
+}
+
+impl<const ROW: usize, const WORDS: usize> KeyStates<ROW, WORDS> {
+    const RELEASED: Self = Self {
+        pressed: KeySet::EMPTY,
+        active: KeySet::EMPTY,
+        timers: DebounceTimers::STOPPED,
+    };
+
+    fn pressed(&self, pos: KeyPos) -> bool {
+        self.pressed.contains(pos)
+    }
+
+    fn all_released(&self) -> bool {
+        (self.pressed | self.active).is_empty()
+    }
+
+    /// Debounce every key on its new reading and return the keys that changed.
+    fn debounce(&mut self, key_active: KeySet<ROW, WORDS>) -> KeySet<ROW, WORDS> {
+        // A debounce ends once its timer runs out, even if this reading went back: the key watcher may
+        // have ended it while the CPU slept, before this reading.
+        let ended = (self.pressed ^ self.active) & self.timers.run_out();
+        self.pressed = self.pressed ^ ended;
+        // A reading that differs from the reported state starts a debounce, unless one runs already; one
+        // that matches ends it.
+        let debouncing = self.pressed ^ self.active;
+        self.timers.start((self.pressed ^ key_active) & !debouncing);
+        self.active = key_active;
+        ended
+    }
+
+    /// The keys that aren't released: they debounce or are held.
+    fn needing_watch(&self) -> impl Iterator<Item = (KeyPos, KeyState)> + '_ {
+        (self.pressed | self.active).iter().map(|pos| {
+            let remaining = self.timers.remaining(pos);
+            let key = match (self.pressed.contains(pos), self.active.contains(pos)) {
+                (true, true) => KeyState::Pressed,
+                (true, false) => KeyState::Releasing(remaining),
+                (false, _) => KeyState::Pressing(remaining),
+            };
+            (pos, key)
+        })
+    }
+
+    fn count_down(&mut self, ms: u8) {
+        self.timers.count_down(ms);
+    }
+
+    /// Take what the hardware sampled for a key.
+    fn update(&mut self, Sample { pos, remaining }: Sample) {
+        self.active.set(pos, self.pressed.contains(pos) != remaining.is_some());
+        if let Some(ms) = remaining {
+            self.timers.set_remaining(pos, ms);
+        }
+    }
+}
+
 /// Drives the matrix pins: scans the keys, sleeps until a key is pressed, and hands held keys to a
 /// [`KeyWatcher`] that keeps debouncing them in hardware while the CPU sleeps.
 pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
@@ -210,7 +278,7 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
 pub trait KeyWatcher {
     /// Add a key with its debounce state, or return `false` if the hardware can't watch it together with
     /// the keys added so far.
-    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool;
+    fn add(&mut self, pos: KeyPos, key: KeyState) -> bool;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
     /// watched key may have changed or a new key is pressed. Then return what the hardware sampled for
@@ -237,11 +305,7 @@ pub struct WatchedMatrix<
     const COL_OFFSET: usize = 0,
 > {
     driver: D,
-    /// The keys reported pressed.
-    pressed: KeySet<ROW, WORDS>,
-    /// The keys read pressed at the last scan. A key in only one of `pressed` and `active` debounces.
-    active: KeySet<ROW, WORDS>,
-    timers: DebounceTimers<ROW, WORDS>,
+    keys: KeyStates<ROW, WORDS>,
 }
 
 impl<
@@ -262,59 +326,34 @@ impl<
         };
         Self {
             driver,
-            pressed: KeySet::EMPTY,
-            active: KeySet::EMPTY,
-            timers: DebounceTimers::STOPPED,
+            keys: KeyStates::RELEASED,
         }
     }
 
-    /// Debounce every key on its new reading like `DefaultDebouncer`: a key changes once it has read
-    /// differently from its reported state for `DEBOUNCE_MS`.
+    /// Debounce every key on its new reading and report the keys that changed.
     async fn debounce(&mut self, key_active: KeySet<ROW, WORDS>) {
-        // A debounce ends once its timer runs out, even if this reading went back:
-        // the key watcher may have ended it while the CPU slept, before this reading.
-        let ended = (self.pressed ^ self.active) & self.timers.run_out();
-        self.pressed = self.pressed ^ ended;
-        for pos in ended.iter() {
+        for pos in self.keys.debounce(key_active).iter() {
             let (row, col) = (pos.row as usize + ROW_OFFSET, pos.col as usize + COL_OFFSET);
-            publish_event_async(KeyboardEvent::key(row as u8, col as u8, self.pressed.contains(pos))).await;
+            publish_event_async(KeyboardEvent::key(row as u8, col as u8, self.keys.pressed(pos))).await;
         }
-        // A reading that differs from the reported state starts a debounce, unless one runs already; one
-        // that matches ends it.
-        let debouncing = self.pressed ^ self.active;
-        self.timers.start((self.pressed ^ key_active) & !debouncing);
-        self.active = key_active;
     }
 
-    /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
+    /// Wait for the next change. Sleep until any key is pressed if all keys are released. Otherwise let
     /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
     async fn wait(&mut self) {
-        // A key that isn't released is debouncing or held.
-        let watched = self.pressed | self.active;
-        if watched.is_empty() {
+        if self.keys.all_released() {
             return self.driver.wait_for_any_key().await;
         }
         let mut key_watcher = self.driver.key_watcher();
-        for pos in watched.iter() {
-            let key = match (self.pressed.contains(pos), self.active.contains(pos)) {
-                (false, false) => KeyState::Released,
-                (false, true) => KeyState::Pressing(self.timers.remaining(pos)),
-                (true, true) => KeyState::Pressed,
-                (true, false) => KeyState::Releasing(self.timers.remaining(pos)),
-            };
-            if !key_watcher.add(pos, &key) {
-                // The timers count whole milliseconds. Counting the least time slept only delays a
-                // debounce, it never ends one early.
-                Timer::after_millis(1).await;
-                return self.timers.count_down(1);
-            }
+        if !self.keys.needing_watch().all(|(pos, key)| key_watcher.add(pos, key)) {
+            // The timers count whole milliseconds. Counting the least time slept only delays a debounce, it
+            // never ends one early.
+            Timer::after_millis(1).await;
+            return self.keys.count_down(1);
         }
-        // Every debouncing key is watched, so the samples set every timer in use.
-        for Sample { pos, remaining } in key_watcher.watch().await {
-            self.active.set(pos, self.pressed.contains(pos) != remaining.is_some());
-            if let Some(ms) = remaining {
-                self.timers.set_remaining(pos, ms);
-            }
+        // Every debouncing key is watched, so the samples update every timer in use.
+        for sample in key_watcher.watch().await {
+            self.keys.update(sample);
         }
     }
 }

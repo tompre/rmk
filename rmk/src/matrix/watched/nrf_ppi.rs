@@ -183,7 +183,7 @@ pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
 }
 
 impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, COL> {
-    fn add(&mut self, pos: KeyPos, key: &KeyState) -> bool {
+    fn add(&mut self, pos: KeyPos, key: KeyState) -> bool {
         let slot = Slot {
             pos,
             pressed: key.pressed(),
