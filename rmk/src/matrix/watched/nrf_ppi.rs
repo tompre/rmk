@@ -186,15 +186,14 @@ pub struct PpiKeyWatcher<'a, const ROW: usize, const COL: usize> {
 }
 
 impl<'a, const ROW: usize, const COL: usize> KeyWatcher<'a> for PpiKeyWatcher<'a, ROW, COL> {
-    fn add(&mut self, pos: KeyPos, state: &'a mut KeyState) -> Result<(), KeyWatcherFull> {
+    fn add(mut self, pos: KeyPos, state: &'a mut KeyState) -> Result<Self, KeyWatcherFull> {
         self.slots.push(Slot { pos, state }).map_err(|_| KeyWatcherFull)?;
         let mut channels = PpiChannels::dry_run();
         wire_ppi(&mut channels, &self.slots, &SlotPins::of(&self.slots));
         if channels.used > FREE_PPI_CHANNELS {
-            self.slots.pop();
             return Err(KeyWatcherFull);
         }
-        Ok(())
+        Ok(self)
     }
 
     async fn watch(mut self) {

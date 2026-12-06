@@ -57,9 +57,9 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
 pub struct KeyWatcherFull;
 
 /// Debounces the keys added to it in hardware while the CPU sleeps.
-pub trait KeyWatcher<'a> {
-    /// Add a key with its debounce state.
-    fn add(&mut self, pos: KeyPos, key: &'a mut KeyState) -> Result<(), KeyWatcherFull>;
+pub trait KeyWatcher<'a>: Sized {
+    /// Add a key with its debounce state. A full key watcher is dropped.
+    fn add(self, pos: KeyPos, key: &'a mut KeyState) -> Result<Self, KeyWatcherFull>;
 
     /// Load the keys' debounce state into the hardware and let it watch them while the CPU sleeps, until a
     /// watched key may have changed or a new key is pressed. Then write what the hardware sampled into
@@ -115,8 +115,7 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         if !self.keys.iter().flatten().any(KeyState::needs_watching) {
             return self.driver.wait_for_any_key().await;
         }
-        let mut key_watcher = self.driver.key_watcher();
-        let added = self
+        let key_watcher = self
             .keys
             .iter_mut()
             .enumerate()
@@ -130,9 +129,9 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
                 })
             })
             .filter(|(_, key)| key.needs_watching())
-            .try_for_each(|(pos, key)| key_watcher.add(pos, key));
-        match added {
-            Ok(()) => key_watcher.watch().await,
+            .try_fold(self.driver.key_watcher(), |key_watcher, (pos, key)| key_watcher.add(pos, key));
+        match key_watcher {
+            Ok(key_watcher) => key_watcher.watch().await,
             Err(KeyWatcherFull) => Timer::after(SCAN_INTERVAL).await,
         }
     }
