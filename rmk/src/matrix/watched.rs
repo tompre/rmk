@@ -109,30 +109,26 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         }
     }
 
-    /// Wait for the next change. Sleep until any key is pressed if no key needs watching. Otherwise let
-    /// the key watcher debounce the keys while the CPU sleeps, or poll if they don't fit it.
-    async fn wait(&mut self) {
+    /// Wait for the next change: sleep until any key is pressed if no key needs watching, otherwise let the
+    /// key watcher debounce the keys while the CPU sleeps. Fails if they don't fit the key watcher.
+    async fn wait(&mut self) -> Result<(), KeyWatcherFull> {
         if !self.keys.iter().flatten().any(KeyState::needs_watching) {
-            return self.driver.wait_for_any_key().await;
+            self.driver.wait_for_any_key().await;
+            return Ok(());
         }
+        let mut key_watcher = self.driver.key_watcher();
         // `flatten` walks the keys column by column, so the `i`-th key is at `i / ROW, i % ROW`.
-        let key_watcher = self
-            .keys
-            .iter_mut()
-            .flatten()
-            .enumerate()
-            .filter(|(_, key)| key.needs_watching())
-            .try_fold(self.driver.key_watcher(), |key_watcher, (i, key)| {
+        for (i, key) in self.keys.iter_mut().flatten().enumerate() {
+            if key.needs_watching() {
                 let pos = KeyPos {
                     row: (i % ROW) as u8,
                     col: (i / ROW) as u8,
                 };
-                key_watcher.add(pos, key)
-            });
-        match key_watcher {
-            Ok(key_watcher) => key_watcher.watch().await,
-            Err(KeyWatcherFull) => Timer::after(SCAN_INTERVAL).await,
+                key_watcher = key_watcher.add(pos, key)?;
+            }
         }
+        key_watcher.watch().await;
+        Ok(())
     }
 }
 
@@ -143,7 +139,10 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
         loop {
             self.driver.scan(&mut self.keys);
             self.debounce().await;
-            self.wait().await;
+            // Keys that don't fit the key watcher are polled.
+            if let Err(KeyWatcherFull) = self.wait().await {
+                Timer::after(SCAN_INTERVAL).await;
+            }
         }
     }
 }
