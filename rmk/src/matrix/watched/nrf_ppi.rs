@@ -308,7 +308,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             } else {
                 // A missed edge is a bounce, which restarts the press debounce, unless the input pin is
                 // masked.
-                let masked = self.driver.row_pins[usize::from(key.pos.row)].is_high();
+                let masked = self.driver.row_pins[key.pos.row as usize].is_high();
                 if counter.hit_first_absence() && !masked {
                     key.changed_at = Some(now);
                     self.driver.stats.record_press_restart();
@@ -469,7 +469,7 @@ fn wire_ppi(channels: &mut PpiChannels, slots: &[Slot], pins: &SlotPins) {
                 COUNTERS
                     .iter()
                     .zip(slots)
-                    .filter(|(_, key)| usize::from(key.pos.col) == col)
+                    .filter(|(_, key)| key.pos.col as usize == col)
                     .map(|(counter, _)| counter.count_task()),
             )
             .collect();

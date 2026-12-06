@@ -134,7 +134,7 @@ impl<D: WatchedMatrixDriver<ROW, COL>, const ROW: usize, const COL: usize, const
             }
         }
         for sample in key_watcher.watch().await {
-            self.keys[usize::from(sample.pos.col)][usize::from(sample.pos.row)].changed_at = sample.changed_at;
+            self.keys[sample.pos.col as usize][sample.pos.row as usize].changed_at = sample.changed_at;
         }
     }
 }
