@@ -15,8 +15,8 @@
 //! The PPI channels limit which keys fit: up to 4 keys on 1–2 output pins, keys on 3 output pins only if
 //! they use at most 2 input pins, and 4 output pins only if all keys share one input pin.
 //!
-//! The driver owns RTC2, TIMER1–4 and EGU1 through [`PpiPeripherals`]. It also uses GPIOTE channels 0–7,
-//! PPI channels 0–16 and PPI groups 0–3, which nothing else in RMK claims.
+//! The driver owns RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16 and PPI groups 0–3 through
+//! [`PpiPeripherals`].
 
 use core::future::{pending, poll_fn};
 use core::iter::once;
@@ -660,6 +660,8 @@ impl PpiOutputPin {
 }
 
 /// Peripherals the driver drives through their registers. Owning them keeps other drivers off them.
+// Embassy has no type-erased PPI or GPIOTE channel, so each one is its own type.
+#[allow(clippy::type_complexity)]
 pub struct PpiPeripherals {
     pub rtc: Peri<'static, peripherals::RTC2>,
     pub timers: (
@@ -669,4 +671,42 @@ pub struct PpiPeripherals {
         Peri<'static, peripherals::TIMER4>,
     ),
     pub egu: Peri<'static, peripherals::EGU1>,
+    /// Channels 0–16, the ones MPSL and the SoftDevice Controller leave free.
+    pub ppi_channels: (
+        Peri<'static, peripherals::PPI_CH0>,
+        Peri<'static, peripherals::PPI_CH1>,
+        Peri<'static, peripherals::PPI_CH2>,
+        Peri<'static, peripherals::PPI_CH3>,
+        Peri<'static, peripherals::PPI_CH4>,
+        Peri<'static, peripherals::PPI_CH5>,
+        Peri<'static, peripherals::PPI_CH6>,
+        Peri<'static, peripherals::PPI_CH7>,
+        Peri<'static, peripherals::PPI_CH8>,
+        Peri<'static, peripherals::PPI_CH9>,
+        Peri<'static, peripherals::PPI_CH10>,
+        Peri<'static, peripherals::PPI_CH11>,
+        Peri<'static, peripherals::PPI_CH12>,
+        Peri<'static, peripherals::PPI_CH13>,
+        Peri<'static, peripherals::PPI_CH14>,
+        Peri<'static, peripherals::PPI_CH15>,
+        Peri<'static, peripherals::PPI_CH16>,
+    ),
+    /// One group per window.
+    pub ppi_groups: (
+        Peri<'static, peripherals::PPI_GROUP0>,
+        Peri<'static, peripherals::PPI_GROUP1>,
+        Peri<'static, peripherals::PPI_GROUP2>,
+        Peri<'static, peripherals::PPI_GROUP3>,
+    ),
+    /// One channel per watched output and input pin.
+    pub gpiote_channels: (
+        Peri<'static, peripherals::GPIOTE_CH0>,
+        Peri<'static, peripherals::GPIOTE_CH1>,
+        Peri<'static, peripherals::GPIOTE_CH2>,
+        Peri<'static, peripherals::GPIOTE_CH3>,
+        Peri<'static, peripherals::GPIOTE_CH4>,
+        Peri<'static, peripherals::GPIOTE_CH5>,
+        Peri<'static, peripherals::GPIOTE_CH6>,
+        Peri<'static, peripherals::GPIOTE_CH7>,
+    ),
 }
