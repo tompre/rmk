@@ -4,7 +4,7 @@
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{COUNTERS, EGU_UNKNOWN_KEY, MAX_SLOTS, Slot, WindowClock};
+use super::{COUNTERS, EGU_UNKNOWN_KEY, MAX_SLOTS, Slot};
 
 /// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -21,8 +21,6 @@ struct Counts {
     unknown_key_wakes: u32,
     /// Press debounces restarted by a missed edge.
     press_restarts: u32,
-    /// Times the RTC2 counter ran past CC1, which stalls the PPI loop.
-    rtc_overruns: u32,
 }
 
 pub(super) struct Stats {
@@ -40,16 +38,6 @@ impl Stats {
 
     pub(super) fn record_press_restart(&mut self) {
         self.counts.press_restarts += 1;
-    }
-
-    /// Run before starting the clock: counts the starts that have to wait for its last STOP to settle.
-    /// Run before stopping the loop. A counter past CC1 means the PPI loop stalled until the 24-bit wrap.
-    pub(super) fn check_rtc(&mut self) {
-        let rtc = pac::RTC2;
-        if rtc.counter().read().counter() > rtc.cc(WindowClock::CC_WINDOW_END).read().compare() + 1 {
-            self.counts.rtc_overruns += 1;
-            warn!("ppi: RTC2 counter ran past CC1");
-        }
     }
 
     /// Account a sleep that started at `slept_at` and woke on a counter or the EGU, the press `deadline`, or
@@ -91,14 +79,13 @@ impl Stats {
             c.watching.map(|d| d.as_millis())
         );
         info!(
-            "ppi wakes: port {}, deadline {}, first absence {}, release {}, unknown key {}, press restarts {}, rtc overruns {}",
+            "ppi wakes: port {}, deadline {}, first absence {}, release {}, unknown key {}, press restarts {}",
             c.port_wakes,
             c.deadline_wakes,
             c.first_absence_wakes,
             c.release_wakes,
             c.unknown_key_wakes,
-            c.press_restarts,
-            c.rtc_overruns
+            c.press_restarts
         );
         self.since = now;
         self.counts = Counts::default();

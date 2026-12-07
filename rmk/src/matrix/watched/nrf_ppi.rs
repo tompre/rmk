@@ -162,6 +162,8 @@ pub struct PpiKeyWatcher<'d, const ROW: usize, const COL: usize> {
 
 impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, COL> {
     async fn watch(self) -> impl IntoIterator<Item = (KeyPos, Option<u8>)> {
+        // Wait for the last watch's STOP before the next one writes RTC2.
+        Timer::at(self.driver.clock.stopped_at + WindowClock::TASK_DELAY).await;
         // Output pins of unwatched keys stay HIGH, so a press on one raises its input pin.
         for (col, col_pin) in self.driver.col_pins.iter_mut().enumerate() {
             if !self.pins.outputs.contains(&(col as u8)) {
@@ -251,7 +253,7 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
 
         // Start the first window by hand: the PPI loop starts every later window from the one before. The
         // window end link on channel 0 runs in every window.
-        driver.clock.restart(pins.outputs.len());
+        driver.clock.start(pins.outputs.len());
         let ppi = pac::PPI;
         ppi.chenset().write(|w| w.set_ch(0, true));
         ppi.tasks_chg(0).en().write_value(1);
@@ -308,10 +310,7 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
         };
         select3(interrupt, unwatched_press, deadline).await;
         #[cfg(feature = "ppi_stats")]
-        {
-            self.driver.stats.check_rtc();
-            (self.driver.stats).record_sleep(slept_at, press_debounce_end, self.slots, self.pins.outputs.len());
-        }
+        (self.driver.stats).record_sleep(slept_at, press_debounce_end, self.slots, self.pins.outputs.len());
         slept_at.elapsed()
     }
 }
@@ -321,6 +320,7 @@ impl<const ROW: usize, const COL: usize> Drop for Sampling<'_, ROW, COL> {
         // Disabling the PPI channels stops the loop at once. The counters keep their values.
         let ppi = pac::PPI;
         ppi.chenclr().write(|w| w.0 = (1 << FREE_PPI_CHANNELS) - 1);
+        self.driver.clock.stop();
         // One PPI group per window.
         for g in 0..MAX_SLOTS {
             ppi.chg(g).write(|w| w.0 = 0);
@@ -548,9 +548,12 @@ impl Counter {
     }
 }
 
-/// RTC2, which times the windows of the PPI loop. It runs all the time: its tasks take effect up to ~46 µs
-/// late, so a START right after a STOP could be lost.
-struct WindowClock;
+/// RTC2, which times the windows of the PPI loop. It runs only during a watch: a CPU access to a running RTC
+/// can fire a COMPARE event twice (nRF52840 anomaly 179), which would COUNT a present key as absent.
+struct WindowClock {
+    /// RTC2 tasks take effect up to ~46 µs late, so a STOP may not have landed yet.
+    stopped_at: Instant,
+}
 
 impl WindowClock {
     /// RTC2 ticks per ~1 ms cycle at 32.768 kHz: 32 ticks of 30.5 µs.
@@ -559,6 +562,8 @@ impl WindowClock {
     const CC_PULSE_END: usize = 0;
     /// Compare channel that ends the window.
     const CC_WINDOW_END: usize = 1;
+    /// Two RTC ticks, which covers the ~46 µs worst case of a task.
+    const TASK_DELAY: Duration = Duration::from_micros(62);
 
     fn new() -> Self {
         let rtc = pac::RTC2;
@@ -569,17 +574,25 @@ impl WindowClock {
             w.set_compare(Self::CC_PULSE_END, true);
             w.set_compare(Self::CC_WINDOW_END, true);
         });
-        rtc.tasks_start().write_value(1);
-        Self
+        Self {
+            stopped_at: Instant::MIN,
+        }
     }
 
-    /// Restart the cycle from 0 with `windows` windows. Until the CLEAR lands, the first window may end early.
-    fn restart(&mut self, windows: usize) {
+    /// Start cycles of `windows` windows from 0. Only call once RTC2 has settled.
+    fn start(&mut self, windows: usize) {
         // A PPI-triggered RTC CLEAR lands one tick late, so a window of `CC + 1` ticks keeps the cycle at
         // about `CYCLE_TICKS` (30 ticks for 3 windows).
         let window_ticks = Self::CYCLE_TICKS / windows as u32;
-        pac::RTC2.cc(Self::CC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
-        pac::RTC2.tasks_clear().write_value(1);
+        let rtc = pac::RTC2;
+        rtc.cc(Self::CC_WINDOW_END).write(|w| w.set_compare(window_ticks - 1));
+        rtc.tasks_clear().write_value(1);
+        rtc.tasks_start().write_value(1);
+    }
+
+    fn stop(&mut self) {
+        pac::RTC2.tasks_stop().write_value(1);
+        self.stopped_at = Instant::now();
     }
 }
 
