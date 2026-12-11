@@ -60,8 +60,8 @@ pub(crate) fn rmk_entry_select(
         }
     });
     let devices_task = {
+        // The matrix runs in its own task, see `spawned_tasks`.
         let mut devs = devices.clone();
-        devs.push(quote! {matrix});
         if hardware.storage.is_some() {
             devs.push(quote! {storage});
         }
@@ -122,13 +122,33 @@ pub(crate) fn rmk_entry_select(
     } else {
         (quote! {}, 0)
     };
-    let (transport_prelude, transport_tasks) = transport_setup(
+    let (transport_prelude, transport_tasks, mut spawned) = transport_setup(
         host,
         communication,
         split_peripheral_matrices,
         &dfu_interface,
         num_peripherals,
     );
+    // Profiling build: run the matrix and the transports in their own executor tasks, so a wake of
+    // one doesn't poll everything else in the main task's join. A task can't be generic, so it
+    // takes the future type-erased. `main` never returns, so its pinned locals live for the rest
+    // of the program and may be lent as `'static`.
+    spawned.insert(0, format_ident!("matrix"));
+    let pool_size = proc_macro2::Literal::usize_unsuffixed(spawned.len());
+    let spawned_tasks = spawned.iter().map(|runnable| {
+        let name = runnable.to_string();
+        quote! {
+            let future = ::core::pin::pin!(async {
+                ::rmk::profile!(#name, #runnable.run()).await;
+            });
+            let future: ::core::pin::Pin<&mut dyn ::core::future::Future<Output = ()>> = future;
+            spawner.spawn(rmk_spawned_task(unsafe { ::core::mem::transmute(future) }).unwrap());
+        }
+    });
+    let transport_prelude = quote! {
+        #transport_prelude
+        #(#spawned_tasks)*
+    };
 
     let entry = match board {
         BoardConfig::Split(split_config) => {
@@ -218,6 +238,12 @@ pub(crate) fn rmk_entry_select(
 
     quote! {
         use ::rmk::core_traits::Runnable;
+        #[::embassy_executor::task(pool_size = #pool_size)]
+        async fn rmk_spawned_task(
+            future: ::core::pin::Pin<&'static mut dyn ::core::future::Future<Output = ()>>,
+        ) {
+            future.await
+        }
         #entry
     }
 }
@@ -261,7 +287,7 @@ fn transport_setup(
     split_peripheral_matrices: TokenStream2,
     dfu_interface: &TokenStream2,
     num_peripherals: usize,
-) -> (TokenStream2, Vec<TokenStream2>) {
+) -> (TokenStream2, Vec<TokenStream2>, Vec<syn::Ident>) {
     let wpm_prelude = quote! {
         let mut wpm_processor = ::rmk::processor::builtin::wpm::WpmProcessor::new();
     };
@@ -290,7 +316,6 @@ fn transport_setup(
     let ble_prelude = quote! {
         let mut ble_transport = ::rmk::ble::BleTransport::new(ble_controller, ble_addr, rmk_config #split_peripheral_matrices) #with_host;
     };
-    let ble_task = quote! { ble_transport.run() };
 
     // The DFU updater task runs alongside the transport it feeds.
     let dfu_task = if dfu_interface.is_empty() {
@@ -305,18 +330,22 @@ fn transport_setup(
                 #wpm_prelude
                 #usb_prelude
             };
-            let mut tasks = vec![quote! { usb_transport.run() }, wpm_task];
+            let mut tasks = vec![wpm_task];
             if !dfu_task.is_empty() {
                 tasks.push(dfu_task);
             }
-            (prelude, tasks)
+            (prelude, tasks, vec![format_ident!("usb_transport")])
         }
         CommunicationConfig::Ble(_) => {
             let prelude = quote! {
                 #wpm_prelude
                 #ble_prelude
             };
-            (prelude, vec![ble_task, wpm_task])
+            (
+                prelude,
+                vec![wpm_task],
+                vec![format_ident!("ble_transport")],
+            )
         }
         CommunicationConfig::Both(_, _) => {
             let prelude = quote! {
@@ -324,11 +353,18 @@ fn transport_setup(
                 #usb_prelude
                 #ble_prelude
             };
-            let mut tasks = vec![quote! { usb_transport.run() }, ble_task, wpm_task];
+            let mut tasks = vec![wpm_task];
             if !dfu_task.is_empty() {
-                tasks.insert(1, dfu_task);
+                tasks.push(dfu_task);
             }
-            (prelude, tasks)
+            (
+                prelude,
+                tasks,
+                vec![
+                    format_ident!("usb_transport"),
+                    format_ident!("ble_transport"),
+                ],
+            )
         }
         CommunicationConfig::None => panic!("USB and BLE are both disabled"),
     }
@@ -344,9 +380,17 @@ pub(crate) fn expand_tasks(tasks: Vec<TokenStream2>) -> TokenStream2 {
         let mut name = if let Some(list) = name.strip_prefix("::rmk::run_all!") {
             format!("run_all{}", list.trim_end_matches(','))
         } else if let Some((_, after)) = name.rsplit_once("&mut") {
-            after.split(|c| !is_ident(c)).next().unwrap_or_default().to_string()
+            after
+                .split(|c| !is_ident(c))
+                .next()
+                .unwrap_or_default()
+                .to_string()
         } else if let Some((before, _)) = name.split_once(".run(") {
-            before.rsplit(|c| !is_ident(c)).next().unwrap_or_default().to_string()
+            before
+                .rsplit(|c| !is_ident(c))
+                .next()
+                .unwrap_or_default()
+                .to_string()
         } else {
             name
         };
