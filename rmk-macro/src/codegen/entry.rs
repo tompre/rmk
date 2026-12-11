@@ -61,7 +61,10 @@ pub(crate) fn rmk_entry_select(
     });
     let devices_task = {
         let mut devs = devices.clone();
-        devs.push(quote! {matrix});
+        // Scan-rate test build: a split central runs its matrix in its own task, see `matrix_task_prelude`.
+        if !matches!(hardware.board, BoardConfig::Split(_)) {
+            devs.push(quote! {matrix});
+        }
         if hardware.storage.is_some() {
             devs.push(quote! {storage});
         }
@@ -199,9 +202,26 @@ pub(crate) fn rmk_entry_select(
                 }
             }
             let joined = join_all_tasks(tasks);
+            // Scan-rate test build: run the matrix in its own executor task, so its yields don't poll the rest of
+            // RMK. The task takes the matrix future type-erased, as the matrix type is only known here. `main` never
+            // returns, so its pinned locals live for the rest of the program and may be lent as `'static`.
+            let matrix_task_prelude = quote! {
+                #[::embassy_executor::task]
+                async fn matrix_task(future: ::core::pin::Pin<&'static mut dyn ::core::future::Future<Output = ()>>) {
+                    future.await
+                }
+                let matrix_future = ::core::pin::pin!(async move {
+                    matrix.run().await;
+                });
+                let matrix_future: ::core::pin::Pin<&mut dyn ::core::future::Future<Output = ()>> = matrix_future;
+                let matrix_future: ::core::pin::Pin<&'static mut dyn ::core::future::Future<Output = ()>> =
+                    unsafe { ::core::mem::transmute(matrix_future) };
+                spawner.spawn(matrix_task(matrix_future).unwrap());
+            };
             quote! {
                 #transport_prelude
                 #auto_mouse_layer_prelude
+                #matrix_task_prelude
                 #joined
             }
         }
