@@ -340,6 +340,28 @@ where
             }
             #[cfg(not(feature = "async_matrix"))]
             Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
+            // Scan-rate measurement for a test build: log the average rate of complete scans every minute. The
+            // clock is read only every 1024 scans, so reading it barely slows the scan.
+            {
+                use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+                static SCANS: AtomicU32 = AtomicU32::new(0);
+                static WINDOW_START_MS: AtomicU32 = AtomicU32::new(0);
+                let scans = SCANS.fetch_add(1, Relaxed) + 1;
+                if scans % 1024 == 0 {
+                    let now = embassy_time::Instant::now().as_millis() as u32;
+                    let elapsed = now.wrapping_sub(WINDOW_START_MS.load(Relaxed));
+                    if elapsed >= 60_000 {
+                        info!(
+                            "matrix: {} complete scans/s on average over the last {} ms ({} scans)",
+                            u64::from(scans) * 1000 / u64::from(elapsed),
+                            elapsed,
+                            scans
+                        );
+                        SCANS.store(0, Relaxed);
+                        WINDOW_START_MS.store(now, Relaxed);
+                    }
+                }
+            }
             self.scan_pos = (0, 0);
         }
     }
