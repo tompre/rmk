@@ -4,7 +4,7 @@
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{Counting, EGU_UNKNOWN_KEY, MAX_SLOTS};
+use super::{Counting, EGU_UNKNOWN_KEY, MAX_SLOTS, Watched};
 
 /// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -47,20 +47,20 @@ impl Stats {
         slept_at: Instant,
         deadline: Option<Instant>,
         counting: &Counting<'_>,
-        output_pins: usize,
+        watched: &Watched,
     ) {
         let counts = &mut self.counts;
         let now = Instant::now();
-        counts.watching[output_pins - 1] += now - slept_at;
+        counts.watching[watched.outputs.len() - 1] += now - slept_at;
         if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
             counts.unknown_key_wakes += 1;
         } else if counting
-            .slots()
+            .slots(&watched.slots)
             .any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence())
         {
             counts.release_wakes += 1;
         } else if counting
-            .slots()
+            .slots(&watched.slots)
             .any(|(counter, slot)| slot.key.active() && counter.hit_first_absence())
         {
             // Only keys that read pressed have the first absence armed.

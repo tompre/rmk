@@ -17,12 +17,12 @@
 //!
 //! The driver owns RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16 and PPI groups 0–3 through
 //! [`PpiPeripherals`], as HLists of zero-sized peripherals. It reads each one's number from its type, which compiles
-//! to a constant, so it only writes registers it owns and stores nothing to find them. The types also keep the
-//! hardware's rules:
+//! to a constant, so it only writes registers it owns and stores nothing to find them. It lends them with
+//! [`Peri::reborrow`], which is zero-sized too, unlike a reference. The types also keep the hardware's rules:
 //! - The CPU writes RTC2 only while it is stopped ([`WindowClock`], nRF52840 anomaly 179).
 //! - A TIMER is read only while started, and every started TIMER is shut down ([`Counting`], nRF52 anomaly 78).
-//! - A PPI channel is linked only while disabled: linking borrows the [`PpiResources`] mutably, and [`Sampling`]
-//!   holds them while the channels run.
+//! - A PPI channel is linked only while disabled: linking borrows the [`PpiResources`], and [`Sampling`] holds
+//!   them while the channels run.
 
 use core::future::{pending, poll_fn};
 use core::iter::once;
@@ -37,7 +37,7 @@ use embassy_nrf::interrupt::{Interrupt, InterruptExt, Priority};
 use embassy_nrf::mode::Async;
 use embassy_nrf::pac::common::{RW, Reg, W};
 use embassy_nrf::pac::gpiote::vals::{Mode as GpioteMode, Outinit, Polarity};
-use embassy_nrf::{Peri, gpiote, pac, peripherals, ppi};
+use embassy_nrf::{Peri, PeripheralType, gpiote, pac, peripherals, ppi};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use frunk::HList;
@@ -52,7 +52,7 @@ use crate::event::KeyPos;
 mod stats;
 
 /// One counter per watched key, so as many slots as there are counter TIMERs.
-const MAX_SLOTS: usize = <CounterTimers as HList>::LEN;
+const MAX_SLOTS: usize = <CounterTimers<'static> as HList>::LEN;
 /// MPSL owns interrupt priorities 0 and 1.
 const PRIORITY: Priority = Priority::P3;
 
@@ -65,8 +65,8 @@ struct Slot {
 
 pub struct PpiMatrixDriver<const ROW: usize, const COL: usize> {
     pins: MatrixPins<ROW, COL>,
-    ppi: PpiResources,
-    timers: CounterTimers,
+    ppi: PpiResources<'static>,
+    timers: CounterTimers<'static>,
     clock: WindowClock,
     #[cfg(feature = "ppi_stats")]
     stats: stats::Stats,
@@ -79,16 +79,32 @@ struct MatrixPins<const ROW: usize, const COL: usize> {
 
 /// The peripherals the PPI loop runs on. Window `g` uses the `g`th pulse channel and PPI group, and input pin `i`
 /// the `i`th sense channel.
-struct PpiResources {
-    pulse_channels: PulseChannels,
-    groups: WindowGroups,
-    sense_channels: SenseChannels,
-    channels: FreePpiChannels,
+struct PpiResources<'d> {
+    pulse_channels: PulseChannels<'d>,
+    groups: WindowGroups<'d>,
+    sense_channels: SenseChannels<'d>,
+    channels: FreePpiChannels<'d>,
     /// Held only to own it; the driver reaches its registers through `pac`.
-    _egu: Peri<'static, peripherals::EGU1>,
+    _egu: Peri<'d, peripherals::EGU1>,
 }
 
-impl PpiResources {
+impl PpiResources<'_> {
+    fn reborrow(&mut self) -> PpiResources<'_> {
+        PpiResources {
+            pulse_channels: self.pulse_channels.reborrow(),
+            groups: self.groups.reborrow(),
+            sense_channels: self.sense_channels.reborrow(),
+            channels: self.channels.reborrow(),
+            _egu: self._egu.reborrow(),
+        }
+    }
+
+    /// The PPI channel of the link that ends each window, the one link enabled in every window.
+    #[inline(always)]
+    fn window_end_channel(&self) -> usize {
+        self.channels.first()
+    }
+
     #[inline(always)]
     fn window(&self, g: usize) -> Window {
         Window {
@@ -113,9 +129,9 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
         const {
             // Each slot adds at most one output and one input pin.
             core::assert!(
-                <PulseChannels as HList>::LEN == MAX_SLOTS
-                    && <WindowGroups as HList>::LEN == MAX_SLOTS
-                    && <SenseChannels as HList>::LEN == MAX_SLOTS,
+                <PulseChannels<'static> as HList>::LEN == MAX_SLOTS
+                    && <WindowGroups<'static> as HList>::LEN == MAX_SLOTS
+                    && <SenseChannels<'static> as HList>::LEN == MAX_SLOTS,
                 "the PPI matrix needs a window and a sense channel per slot"
             );
             core::assert!(
@@ -209,19 +225,19 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> WatchedMatrixDriver
         &mut self,
         keys: impl IntoIterator<Item = (KeyPos, WatchedKey)>,
     ) -> Result<PpiKeyWatcher<'_, ROW, COL>, WatcherFull> {
-        let mut slots = Vec::new();
+        let mut watched = Watched::default();
         for (pos, key) in keys {
             // There is one counter per slot.
-            slots.push(Slot { pos, key }).map_err(|_| WatcherFull)?;
+            watched.slots.push(Slot { pos, key }).map_err(|_| WatcherFull)?;
+            if !watched.outputs.contains(&pos.col) {
+                watched.outputs.push(pos.col).ok();
+            }
+            if !watched.inputs.contains(&pos.row) {
+                watched.inputs.push(pos.row).ok();
+            }
         }
-        let slot_pins = SlotPins::of(&slots);
-        let always = self.ppi.link(&slots, &slot_pins)?;
-        Ok(PpiKeyWatcher {
-            driver: self,
-            slots,
-            slot_pins,
-            always,
-        })
+        self.ppi.link(&watched)?;
+        Ok(PpiKeyWatcher { driver: self, watched })
     }
 }
 
@@ -229,10 +245,7 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> WatchedMatrixDriver
 /// it drives the output pins LOW.
 pub struct PpiKeyWatcher<'d, const ROW: usize, const COL: usize> {
     driver: &'d mut PpiMatrixDriver<ROW, COL>,
-    slots: Vec<Slot, MAX_SLOTS, u8>,
-    slot_pins: SlotPins,
-    /// The links enabled in every window.
-    always: u32,
+    watched: Watched,
 }
 
 impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, COL> {
@@ -241,15 +254,15 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         let clock = driver.clock.stopped().await;
         // Output pins of unwatched keys stay HIGH, so a press on one raises its input pin.
         for (col, col_pin) in driver.pins.cols.iter_mut().enumerate() {
-            if !self.slot_pins.outputs.contains(&(col as u8)) {
+            if !self.watched.outputs.contains(&(col as u8)) {
                 col_pin.pin.set_high();
             }
         }
-        let counting = Counting::start(&mut driver.timers, &self.slots);
-        let sampling = Sampling::start(&mut driver.pins, &driver.ppi, &self.slot_pins, self.always, clock);
+        let counting = Counting::start(driver.timers.reborrow(), &self.watched.slots);
+        let sampling = Sampling::start(&mut driver.pins, driver.ppi.reborrow(), &self.watched, clock);
         let slept_at = Instant::now();
         // The hardware sees bounces but can't time a steady press, so wake when the earliest press debounce ends.
-        let press_debounce_end = (self.slots.iter())
+        let press_debounce_end = (self.watched.slots.iter())
             .filter_map(|slot| match slot.key {
                 WatchedKey::Pressing(left) => Some(left),
                 WatchedKey::Held | WatchedKey::Releasing(_) => None,
@@ -258,14 +271,14 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
             .map(|left| slept_at + Duration::from_millis(left.into()));
         let woke_at = sampling.sleep(&counting, press_debounce_end).await;
         #[cfg(feature = "ppi_stats")]
-        (driver.stats).record_sleep(slept_at, press_debounce_end, &counting, self.slot_pins.outputs.len());
+        (driver.stats).record_sleep(slept_at, press_debounce_end, &counting, &self.watched);
 
         // Read the counters back. The PPI loop gave the pins back to GPIO: the watched output pins are LOW
         // again, the unwatched ones still HIGH, so an input pin that reads high is held by an unwatched key,
         // which hides the edges of the watched keys on it.
         // Only the sleep counts, not the setup before it, so a press debounce never ends early.
         let slept = (woke_at - slept_at).as_millis().min(DEBOUNCE_MS.into()) as u8;
-        let time_left = counting.slots().map(|(counter, slot)| {
+        let time_left = counting.slots(&self.watched.slots).map(|(counter, slot)| {
             let masked = driver.pins.rows[slot.pos.row as usize].pin.is_high();
             let time_left = match slot.key {
                 WatchedKey::Held | WatchedKey::Releasing(_) => {
@@ -305,26 +318,24 @@ impl<const ROW: usize, const COL: usize> Drop for PpiKeyWatcher<'_, ROW, COL> {
 #[must_use]
 struct Sampling<'s, const ROW: usize, const COL: usize> {
     pins: &'s mut MatrixPins<ROW, COL>,
-    ppi: &'s PpiResources,
-    slot_pins: &'s SlotPins,
+    ppi: PpiResources<'s>,
+    watched: &'s Watched,
     /// Stops RTC2 when dropped, after [`Sampling::drop`] has disabled the links.
     _clock: RunningClock<'s>,
 }
 
 impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
-    /// Hand the pins to GPIOTE and start the loop, which [`PpiResources::link`] linked with `always` enabled in
-    /// every window.
+    /// Hand the pins to GPIOTE and start the loop [`PpiResources::link`] linked.
     fn start(
         pins: &'s mut MatrixPins<ROW, COL>,
-        ppi: &'s PpiResources,
-        slot_pins: &'s SlotPins,
-        always: u32,
+        ppi: PpiResources<'s>,
+        watched: &'s Watched,
         clock: StoppedClock<'s>,
     ) -> Self {
-        for (g, &col) in slot_pins.outputs.iter().enumerate() {
+        for (g, &col) in watched.outputs.iter().enumerate() {
             ppi.window(g).pulse.pulse(&pins.cols[col as usize]);
         }
-        for (i, &row) in slot_pins.inputs.iter().enumerate() {
+        for (i, &row) in watched.inputs.iter().enumerate() {
             ppi.sense(i).sense(&pins.rows[row as usize]);
         }
         // Wake on any input edge that no watched key explains.
@@ -333,15 +344,15 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
         egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
 
         // Start the first window by hand: the PPI loop starts every later window from the one before.
-        let clock = clock.start(slot_pins.outputs.len());
-        pac::PPI.chenset().write(|w| w.0 = always);
+        let clock = clock.start(watched.outputs.len());
+        pac::PPI.chenset().write(|w| w.0 = 1 << ppi.window_end_channel());
         let first = ppi.window(0);
         first.group.task_enable().write_value(1);
         first.pulse.task_set().write_value(1);
         Self {
             pins,
             ppi,
-            slot_pins,
+            watched,
             _clock: clock,
         }
     }
@@ -352,7 +363,7 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
         let interrupt = poll_fn(|cx| {
             WAKER.register(cx.waker());
             // The interrupts only wake the task; their events stay set.
-            if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 || counting.woke() {
+            if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 || counting.woke(&self.watched.slots) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -361,7 +372,7 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
         // A press of an unwatched key raises its input pin, as its output pin is HIGH. The watched input
         // pins pulse every cycle, so their futures never complete. `each_mut` hands out the pins in row
         // order.
-        let watched = &self.slot_pins.inputs;
+        let watched = &self.watched.inputs;
         let mut row = 0;
         let unwatched_press = select_array(self.pins.rows.each_mut().map(|row_pin| {
             let is_watched = watched.contains(&row);
@@ -394,31 +405,13 @@ impl<const ROW: usize, const COL: usize> Drop for Sampling<'_, ROW, COL> {
     }
 }
 
-/// The indices of the output and input pins the slots use, in first-seen order. Output pin `outputs[g]` gets
-/// window `g`; input pin `inputs[i]` gets sense channel `i`.
+/// The keys of a watch, one slot each, and the indices of the output and input pins they use, in first-seen order.
+/// Output pin `outputs[g]` gets window `g`; input pin `inputs[i]` gets sense channel `i`.
 #[derive(Default)]
-struct SlotPins {
+struct Watched {
+    slots: Vec<Slot, MAX_SLOTS, u8>,
     outputs: Vec<u8, MAX_SLOTS, u8>,
     inputs: Vec<u8, MAX_SLOTS, u8>,
-}
-
-impl SlotPins {
-    fn of(slots: &[Slot]) -> Self {
-        let mut pins = Self::default();
-        for &Slot {
-            pos: KeyPos { row, col },
-            ..
-        } in slots
-        {
-            if !pins.outputs.contains(&col) {
-                pins.outputs.push(col).ok();
-            }
-            if !pins.inputs.contains(&row) {
-                pins.inputs.push(row).ok();
-            }
-        }
-        pins
-    }
 }
 
 /// EGU1 event that hands the PPI loop to the next output pin.
@@ -426,48 +419,48 @@ const EGU_NEXT_WINDOW: usize = 0;
 /// EGU1 event for an input edge in a window where no watched key explains it.
 const EGU_UNKNOWN_KEY: usize = 1;
 
-impl PpiResources {
-    /// Link the PPI loop for the slots and return the links enabled in every window. The others join their window's
-    /// PPI group. Fails if the links need more PPI channels than the driver owns.
-    fn link(&mut self, slots: &[Slot], pins: &SlotPins) -> Result<u32, WatcherFull> {
+impl PpiResources<'_> {
+    /// Link the PPI loop for the watched keys. Fails if the links need more PPI channels than the driver owns.
+    fn link(&mut self, watched: &Watched) -> Result<(), WatcherFull> {
         let (rtc, egu) = (pac::RTC2, pac::EGU1);
-        let mut always = 0;
-        let mut window_links = [0; MAX_SLOTS];
-        let mut free = self.channels.mask();
-        // Link the next free channel: `event` triggers `task`, and `fork` through the channel's fork. A link of
-        // window `g` joins the PPI group that is enabled only during that window; one without is always enabled.
-        let mut link = |event: Reg<u32, RW>, task: Reg<u32, W>, fork: Option<Reg<u32, W>>, window: Option<usize>| {
-            if free == 0 {
-                return Err(WatcherFull);
-            }
-            let ch = free.trailing_zeros() as usize;
-            free &= free - 1;
-            // A channel connects two registers by their fixed addresses.
+        // A channel connects two registers by their fixed addresses: `event` triggers `task`, and `fork` through
+        // the channel's fork.
+        fn connect(ch: usize, event: Reg<u32, RW>, task: Reg<u32, W>, fork: Option<Reg<u32, W>>) {
             let ppi = pac::PPI;
             ppi.ch(ch).eep().write_value(event.as_ptr() as u32);
             ppi.ch(ch).tep().write_value(task.as_ptr() as u32);
             ppi.fork(ch)
                 .tep()
                 .write_value(fork.map_or(0, |fork| fork.as_ptr() as u32));
-            match window {
-                Some(g) => window_links[g] |= 1 << ch,
-                None => always |= 1 << ch,
-            }
-            Ok(())
-        };
+        }
 
         // Window end: start the next window and restart RTC2. RTC events are synchronised from the 32 kHz
         // domain, so the group chain runs on an EGU event instead.
-        let window_end = rtc.events_compare(WindowClock::CC_WINDOW_END);
-        link(
+        let window_end = self.window_end_channel();
+        connect(
             window_end,
+            rtc.events_compare(WindowClock::CC_WINDOW_END),
             egu.tasks_trigger(EGU_NEXT_WINDOW),
             Some(rtc.tasks_clear()),
-            None,
-        )?;
+        );
 
-        let windows = pins.outputs.len();
-        for (g, &col) in pins.outputs.iter().enumerate() {
+        // Connect the next free channel in window `g`. It joins the PPI group that is enabled only during that
+        // window.
+        let mut window_links = [0; MAX_SLOTS];
+        let mut free = self.channels.mask() & !(1 << window_end);
+        let mut link = |event: Reg<u32, RW>, task: Reg<u32, W>, fork: Option<Reg<u32, W>>, g: usize| {
+            if free == 0 {
+                return Err(WatcherFull);
+            }
+            let ch = free.trailing_zeros() as usize;
+            free &= free - 1;
+            connect(ch, event, task, fork);
+            window_links[g] |= 1 << ch;
+            Ok(())
+        };
+
+        let windows = watched.outputs.len();
+        for (g, &col) in watched.outputs.iter().enumerate() {
             let window = self.window(g);
             let pulse_end = rtc.events_compare(WindowClock::CC_PULSE_END);
             let next_window = egu.events_triggered(EGU_NEXT_WINDOW);
@@ -476,38 +469,33 @@ impl PpiResources {
             // input edge earlier in the window has already cleared a present key's counter, so COUNT leaves it
             // at 1.
             let mut pulse_end_tasks = once(window.pulse.task_clr()).chain(
-                (COUNTERS.iter().zip(slots))
+                (COUNTERS.iter().zip(&watched.slots))
                     .filter(|(_, slot)| slot.pos.col == col)
                     .map(|(counter, _)| counter.0.tasks_count()),
             );
             while let Some(task) = pulse_end_tasks.next() {
-                link(pulse_end, task, pulse_end_tasks.next(), Some(g))?;
+                link(pulse_end, task, pulse_end_tasks.next(), g)?;
             }
 
             // Next window: hand over to the next output pin. A group's channels don't fire on the event that
             // enables them (hardware assumption H1).
             if windows == 1 {
-                link(next_window, window.pulse.task_set(), None, Some(g))?;
+                link(next_window, window.pulse.task_set(), None, g)?;
             } else {
                 let next = self.window((g + 1) % windows);
-                link(
-                    next_window,
-                    next.pulse.task_set(),
-                    Some(next.group.task_enable()),
-                    Some(g),
-                )?;
-                link(next_window, window.group.task_disable(), None, Some(g))?;
+                link(next_window, next.pulse.task_set(), Some(next.group.task_enable()), g)?;
+                link(next_window, window.group.task_disable(), None, g)?;
             }
 
             // Input edges: CLEAR the counter of the key that reads pressed at this output and input pin. Any
             // other edge means an unwatched key was pressed or a releasing key bounced, so wake.
-            for (i, &row) in pins.inputs.iter().enumerate() {
-                let slot = (COUNTERS.iter().zip(slots)).find(|(_, slot)| slot.pos == KeyPos { row, col });
+            for (i, &row) in watched.inputs.iter().enumerate() {
+                let slot = (COUNTERS.iter().zip(&watched.slots)).find(|(_, slot)| slot.pos == KeyPos { row, col });
                 let task = match slot {
                     Some((counter, slot)) if slot.key.active() => counter.0.tasks_clear(),
                     _ => egu.tasks_trigger(EGU_UNKNOWN_KEY),
                 };
-                link(self.sense(i).event_in(), task, None, Some(g))?;
+                link(self.sense(i).event_in(), task, None, g)?;
             }
         }
 
@@ -515,7 +503,7 @@ impl PpiResources {
         for (g, links) in window_links.into_iter().enumerate() {
             self.window(g).group.set(links);
         }
-        Ok(always)
+        Ok(())
     }
 }
 
@@ -537,20 +525,19 @@ impl Counter {
     const CC_CAPTURE: usize = 2;
 }
 
-/// The counters of a watch's slots while they count. A started TIMER draws current even in low-power counter
-/// mode while nothing counts, and STOP doesn't end that (nRF52 anomaly 78), so dropping this shuts them down.
-/// SHUTDOWN keeps the mode and compare values.
+/// The counters while they count. A started TIMER draws current even in low-power counter mode while nothing counts,
+/// and STOP doesn't end that (nRF52 anomaly 78), so dropping this shuts them down. SHUTDOWN keeps the mode and
+/// compare values.
 #[must_use]
 struct Counting<'a> {
-    slots: &'a [Slot],
-    _timers: PhantomData<&'a mut CounterTimers>,
+    _timers: CounterTimers<'a>,
 }
 
 impl<'a> Counting<'a> {
     /// Start counter `i` for slot `i`: a release debounce continues where it left off, a press debounce starts at
     /// "present". Wake on a key that reads pressed at its first absence: a bounce, the start of a release, or
     /// another key masking its input pin. Wake on a key reported pressed at its confirmed release.
-    fn start(_timers: &'a mut CounterTimers, slots: &'a [Slot]) -> Self {
+    fn start(timers: CounterTimers<'a>, slots: &[Slot]) -> Self {
         for (Counter(timer), slot) in COUNTERS.iter().zip(slots) {
             let absent = match slot.key {
                 WatchedKey::Releasing(left) => DEBOUNCE_MS - left,
@@ -569,23 +556,17 @@ impl<'a> Counting<'a> {
                 w.set_compare(Counter::CC_CONFIRMED_ABSENCE, slot.key.pressed());
             });
         }
-        Self {
-            slots,
-            _timers: PhantomData,
-        }
+        Self { _timers: timers }
     }
 
-    /// Each slot with its counter.
-    fn slots(&self) -> impl Iterator<Item = (Started<'_>, &Slot)> {
-        COUNTERS
-            .iter()
-            .map(|&counter| Started(counter, PhantomData))
-            .zip(self.slots)
+    /// Each of the `slots` it started with, with its counter.
+    fn slots<'s>(&self, slots: &'s [Slot]) -> impl Iterator<Item = (Started<'_>, &'s Slot)> {
+        COUNTERS.iter().map(|&counter| Started(counter, PhantomData)).zip(slots)
     }
 
-    /// A wake armed in [`Counting::start`] fired.
-    fn woke(&self) -> bool {
-        self.slots().any(|(counter, slot)| {
+    /// A wake armed in [`Counting::start`] for the `slots` fired.
+    fn woke(&self, slots: &[Slot]) -> bool {
+        self.slots(slots).any(|(counter, slot)| {
             (slot.key.active() && counter.hit_first_absence())
                 || (slot.key.pressed() && counter.hit_confirmed_absence())
         })
@@ -593,8 +574,9 @@ impl<'a> Counting<'a> {
 }
 
 impl Drop for Counting<'_> {
+    /// Shut every counter down. SHUTDOWN does nothing to a TIMER that didn't start.
     fn drop(&mut self) {
-        for (Counter(timer), _) in COUNTERS.iter().zip(self.slots) {
+        for Counter(timer) in COUNTERS {
             timer.intenclr().write(|w| {
                 w.set_compare(Counter::CC_FIRST_ABSENCE, true);
                 w.set_compare(Counter::CC_CONFIRMED_ABSENCE, true);
@@ -777,7 +759,7 @@ trait Numbered<K> {
     fn number(&self) -> usize;
 }
 
-impl<T: gpiote::Channel> Numbered<GpioteKind> for Peri<'static, T> {
+impl<T: gpiote::Channel> Numbered<GpioteKind> for Peri<'_, T> {
     #[inline(always)]
     fn number(&self) -> usize {
         gpiote::Channel::number(&**self)
@@ -785,14 +767,14 @@ impl<T: gpiote::Channel> Numbered<GpioteKind> for Peri<'static, T> {
 }
 
 /// Only configurable channels can be linked.
-impl<T: ppi::ConfigurableChannel> Numbered<PpiChannelKind> for Peri<'static, T> {
+impl<T: ppi::ConfigurableChannel> Numbered<PpiChannelKind> for Peri<'_, T> {
     #[inline(always)]
     fn number(&self) -> usize {
         ppi::Channel::number(&**self)
     }
 }
 
-impl<T: ppi::Group> Numbered<PpiGroupKind> for Peri<'static, T> {
+impl<T: ppi::Group> Numbered<PpiGroupKind> for Peri<'_, T> {
     #[inline(always)]
     fn number(&self) -> usize {
         ppi::Group::number(&**self)
@@ -833,6 +815,37 @@ impl<K, H: Numbered<K>, T: Numbers<K>> Numbers<K> for HCons<H, T> {
     }
 }
 
+/// An HList of peripherals that lends all of them at once, as [`Peri::reborrow`] lends one.
+trait Reborrow {
+    type Borrowed<'a>
+    where
+        Self: 'a;
+
+    fn reborrow(&mut self) -> Self::Borrowed<'_>;
+}
+
+impl Reborrow for HNil {
+    type Borrowed<'a> = HNil;
+
+    fn reborrow(&mut self) -> HNil {
+        HNil
+    }
+}
+
+impl<'d, T: PeripheralType, Tail: Reborrow> Reborrow for HCons<Peri<'d, T>, Tail> {
+    type Borrowed<'a>
+        = HCons<Peri<'a, T>, Tail::Borrowed<'a>>
+    where
+        Self: 'a;
+
+    fn reborrow(&mut self) -> Self::Borrowed<'_> {
+        HCons {
+            head: self.head.reborrow(),
+            tail: self.tail.reborrow(),
+        }
+    }
+}
+
 static WAKER: AtomicWaker = AtomicWaker::new();
 
 /// Wakes the driver. Bind it to TIMER1–4 and EGU1_SWI1.
@@ -842,7 +855,7 @@ pub struct PpiInterruptHandler;
 macro_rules! counter_timers {
     ($($timer:ident),*) => {
         /// The TIMERs that count the watched keys, one per slot.
-        type CounterTimers = HList![$(Peri<'static, peripherals::$timer>),*];
+        type CounterTimers<'d> = HList![$(Peri<'d, peripherals::$timer>),*];
 
         /// Slot `i` counts in `COUNTERS[i]`, the `i`th of [`CounterTimers`].
         const COUNTERS: [Counter; MAX_SLOTS] = [$(Counter(pac::$timer)),*];
@@ -913,48 +926,48 @@ impl PpiOutputPin {
 }
 
 /// One GPIOTE channel per window, which pulses its output pin.
-type PulseChannels = HList![
-    Peri<'static, peripherals::GPIOTE_CH0>,
-    Peri<'static, peripherals::GPIOTE_CH1>,
-    Peri<'static, peripherals::GPIOTE_CH2>,
-    Peri<'static, peripherals::GPIOTE_CH3>,
+type PulseChannels<'d> = HList![
+    Peri<'d, peripherals::GPIOTE_CH0>,
+    Peri<'d, peripherals::GPIOTE_CH1>,
+    Peri<'d, peripherals::GPIOTE_CH2>,
+    Peri<'d, peripherals::GPIOTE_CH3>,
 ];
 
 /// One PPI group per window, which enables the window's links.
-type WindowGroups = HList![
-    Peri<'static, peripherals::PPI_GROUP0>,
-    Peri<'static, peripherals::PPI_GROUP1>,
-    Peri<'static, peripherals::PPI_GROUP2>,
-    Peri<'static, peripherals::PPI_GROUP3>,
+type WindowGroups<'d> = HList![
+    Peri<'d, peripherals::PPI_GROUP0>,
+    Peri<'d, peripherals::PPI_GROUP1>,
+    Peri<'d, peripherals::PPI_GROUP2>,
+    Peri<'d, peripherals::PPI_GROUP3>,
 ];
 
 /// One GPIOTE channel per watched input pin.
-type SenseChannels = HList![
-    Peri<'static, peripherals::GPIOTE_CH4>,
-    Peri<'static, peripherals::GPIOTE_CH5>,
-    Peri<'static, peripherals::GPIOTE_CH6>,
-    Peri<'static, peripherals::GPIOTE_CH7>,
+type SenseChannels<'d> = HList![
+    Peri<'d, peripherals::GPIOTE_CH4>,
+    Peri<'d, peripherals::GPIOTE_CH5>,
+    Peri<'d, peripherals::GPIOTE_CH6>,
+    Peri<'d, peripherals::GPIOTE_CH7>,
 ];
 
 /// Channels 0–16, the ones MPSL and the SoftDevice Controller leave free.
-type FreePpiChannels = HList![
-    Peri<'static, peripherals::PPI_CH0>,
-    Peri<'static, peripherals::PPI_CH1>,
-    Peri<'static, peripherals::PPI_CH2>,
-    Peri<'static, peripherals::PPI_CH3>,
-    Peri<'static, peripherals::PPI_CH4>,
-    Peri<'static, peripherals::PPI_CH5>,
-    Peri<'static, peripherals::PPI_CH6>,
-    Peri<'static, peripherals::PPI_CH7>,
-    Peri<'static, peripherals::PPI_CH8>,
-    Peri<'static, peripherals::PPI_CH9>,
-    Peri<'static, peripherals::PPI_CH10>,
-    Peri<'static, peripherals::PPI_CH11>,
-    Peri<'static, peripherals::PPI_CH12>,
-    Peri<'static, peripherals::PPI_CH13>,
-    Peri<'static, peripherals::PPI_CH14>,
-    Peri<'static, peripherals::PPI_CH15>,
-    Peri<'static, peripherals::PPI_CH16>,
+type FreePpiChannels<'d> = HList![
+    Peri<'d, peripherals::PPI_CH0>,
+    Peri<'d, peripherals::PPI_CH1>,
+    Peri<'d, peripherals::PPI_CH2>,
+    Peri<'d, peripherals::PPI_CH3>,
+    Peri<'d, peripherals::PPI_CH4>,
+    Peri<'d, peripherals::PPI_CH5>,
+    Peri<'d, peripherals::PPI_CH6>,
+    Peri<'d, peripherals::PPI_CH7>,
+    Peri<'d, peripherals::PPI_CH8>,
+    Peri<'d, peripherals::PPI_CH9>,
+    Peri<'d, peripherals::PPI_CH10>,
+    Peri<'d, peripherals::PPI_CH11>,
+    Peri<'d, peripherals::PPI_CH12>,
+    Peri<'d, peripherals::PPI_CH13>,
+    Peri<'d, peripherals::PPI_CH14>,
+    Peri<'d, peripherals::PPI_CH15>,
+    Peri<'d, peripherals::PPI_CH16>,
 ];
 
 /// Peripherals the driver drives through their registers. Owning them keeps other drivers off them. Build the
@@ -962,9 +975,9 @@ type FreePpiChannels = HList![
 pub struct PpiPeripherals {
     pub rtc: Peri<'static, peripherals::RTC2>,
     pub egu: Peri<'static, peripherals::EGU1>,
-    pub timers: CounterTimers,
-    pub pulse_channels: PulseChannels,
-    pub ppi_groups: WindowGroups,
-    pub sense_channels: SenseChannels,
-    pub ppi_channels: FreePpiChannels,
+    pub timers: CounterTimers<'static>,
+    pub pulse_channels: PulseChannels<'static>,
+    pub ppi_groups: WindowGroups<'static>,
+    pub sense_channels: SenseChannels<'static>,
+    pub ppi_channels: FreePpiChannels<'static>,
 }
