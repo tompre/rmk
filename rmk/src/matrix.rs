@@ -369,7 +369,8 @@ where
                 let rate = &mut self.rate;
                 let timer_start = DWT::cycle_count();
                 rate.scan_cycles += u64::from(timer_start.wrapping_sub(rate.timer_end));
-                Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
+                // Scan-rate test build: a plain yield instead of the scan-interval timer, to measure the timer's cost.
+                embassy_futures::yield_now().await;
                 rate.timer_end = DWT::cycle_count();
                 rate.timer_cycles += u64::from(rate.timer_end.wrapping_sub(timer_start));
             }
