@@ -142,6 +142,8 @@ pub(crate) fn chip_init_default(hardware: &Hardware, peripheral_id: Option<usize
                 _ => quote! {},
             };
             quote! {
+                // Scan-rate test build: run code through the flash instruction cache, as the `fast-matrix` branch did.
+                ::embassy_nrf::pac::NVMC.icachecnf().write(|w| w.set_cacheen(true));
                 use embassy_nrf::interrupt::InterruptExt;
                 let mut config = ::embassy_nrf::config::Config::default();
                 #dcdc_config

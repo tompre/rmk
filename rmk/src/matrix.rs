@@ -86,6 +86,8 @@ pub(crate) struct ScanRate {
     window_start_ms: u32,
     /// Cycles from the end of one yield to the start of the next: the scan itself.
     scan_cycles: u64,
+    /// The fewest cycles of a scan in the window: one that no interrupt landed in.
+    scan_min_cycles: u32,
     /// Cycles spent in the yield: the executor and everything it polls.
     yield_cycles: u64,
     yield_end: u32,
@@ -119,7 +121,10 @@ impl ScanRate {
     /// 1024 scans, so reading it barely slows the scan.
     pub(crate) async fn yield_after_scan(&mut self) {
         let yield_start = Self::cycles();
-        self.scan_cycles += u64::from(yield_start.wrapping_sub(self.yield_end));
+        let scan = yield_start.wrapping_sub(self.yield_end);
+        self.scan_cycles += u64::from(scan);
+        // `Default` starts the minimum at 0.
+        self.scan_min_cycles = if self.scans == 0 { scan } else { self.scan_min_cycles.min(scan) };
         embassy_futures::yield_now().await;
         self.yield_end = Self::cycles();
         self.yield_cycles += u64::from(self.yield_end.wrapping_sub(yield_start));
@@ -138,13 +143,15 @@ impl ScanRate {
         let avg = |cycles: u64| cycles * 100 / 64 / scans;
         let (scan, yielded) = (avg(self.scan_cycles), avg(self.yield_cycles));
         info!(
-            "{}: {} complete scans/s over the last {} ms ({} scans); per scan: scan {}.{:02} µs, yield {}.{:02} µs",
+            "{}: {} complete scans/s over the last {} ms ({} scans); per scan: scan {}.{:02} µs ({} cycles, fewest {}), yield {}.{:02} µs",
             self.label,
             scans * 1000 / u64::from(elapsed),
             elapsed,
             scans,
             scan / 100,
             scan % 100,
+            self.scan_cycles / scans,
+            self.scan_min_cycles,
             yielded / 100,
             yielded % 100
         );
