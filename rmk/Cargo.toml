@@ -19,6 +19,9 @@ doctest = false
 [features]
 default = ["defmt", "storage", "vial", "host_lock", "watchdog"]
 
+## Log the polls and CPU cycles of each future in the main task once a minute
+poll_profile = []
+
 ## Enable hardware watchdog support
 watchdog = ["rmk-macro/watchdog"]
 

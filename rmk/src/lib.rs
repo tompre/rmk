@@ -152,6 +152,8 @@ pub mod host;
 pub mod split;
 
 pub mod helper_macro;
+#[cfg(feature = "poll_profile")]
+pub mod poll_profile;
 pub mod layout_macro;
 
 // Test-only helpers for `#[cfg(test)]` modules under `src/` and for the

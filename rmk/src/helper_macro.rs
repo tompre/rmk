@@ -26,6 +26,42 @@ macro_rules! join_all {
     };
 }
 
+/// Wrap `future` so the `poll_profile` feature counts its polls and CPU cycles under `name`.
+#[cfg(feature = "poll_profile")]
+#[macro_export]
+macro_rules! profile {
+    ($name:expr, $future:expr $(,)?) => {{
+        static STAT: $crate::poll_profile::PollStat = $crate::poll_profile::PollStat::new($name);
+        $crate::poll_profile::Profiled::new(&STAT, $future)
+    }};
+}
+
+#[cfg(not(feature = "poll_profile"))]
+#[macro_export]
+macro_rules! profile {
+    ($name:expr, $future:expr $(,)?) => {
+        $future
+    };
+}
+
+/// Like `profile!`, and also logs all stats once a minute.
+#[cfg(feature = "poll_profile")]
+#[macro_export]
+macro_rules! profile_root {
+    ($name:expr, $future:expr $(,)?) => {{
+        static STAT: $crate::poll_profile::PollStat = $crate::poll_profile::PollStat::new($name);
+        $crate::poll_profile::Profiled::root(&STAT, $future)
+    }};
+}
+
+#[cfg(not(feature = "poll_profile"))]
+#[macro_export]
+macro_rules! profile_root {
+    ($name:expr, $future:expr $(,)?) => {
+        $future
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __join_all_chunked {

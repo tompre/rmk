@@ -83,7 +83,7 @@ macro_rules! run_all {
         use $crate::core_traits::Runnable as _;
         $crate::join_all!(
             $(
-                $dev.run()
+                $crate::profile!(::core::stringify!($dev), $dev.run())
             ),*
         )
     }};
