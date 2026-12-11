@@ -576,27 +576,10 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
             let debouncer_type = get_debouncer_type(&split_config.central.matrix);
             match split_config.central.matrix.matrix_type {
                 MatrixType::Normal => {
-                    // Scan-rate test build: the split central runs the `fast-matrix` scan path, col2row only.
-                    assert!(col2row, "the scan-rate test build's fast matrix is col2row only");
-                    let _ = debouncer_type;
-                    let row_numbers = split_config
-                        .central
-                        .matrix
-                        .row_pins
-                        .as_ref()
-                        .expect("row_pins")
-                        .iter()
-                        .map(|pin| {
-                            let (port, number) = pin
-                                .strip_prefix('P')
-                                .and_then(|pin| pin.split_once('_'))
-                                .expect("nRF pin names look like P1_04");
-                            port.parse::<u8>().unwrap() * 32 + number.parse::<u8>().unwrap()
-                        });
-                    let words = (central_row * central_col).div_ceil(32);
                     quote! {
                         #bootmagic
-                        let mut matrix = ::rmk::matrix::fast::FastMatrix::<_, _, #central_row, #central_col, #words, #central_row_offset, #central_col_offset>::new(row_pins, col_pins, [#(#row_numbers),*]);
+                        let debouncer = #debouncer_type::new();
+                        let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #central_row, #central_col, #col2row, #central_row_offset, #central_col_offset>::new(row_pins, col_pins, debouncer);
                     }
                 }
                 MatrixType::DirectPin => {
