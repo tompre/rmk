@@ -4,7 +4,7 @@
 use embassy_nrf::pac;
 use embassy_time::{Duration, Instant};
 
-use super::{Counter, EGU_UNKNOWN_KEY, MAX_SLOTS, Slot};
+use super::{Counting, EGU_UNKNOWN_KEY, MAX_SLOTS};
 
 /// The driver logs its stats at the first wake after this much time.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -46,19 +46,23 @@ impl Stats {
         &mut self,
         slept_at: Instant,
         deadline: Option<Instant>,
-        counters: &[Counter],
-        slots: &[Slot],
+        counting: &Counting<'_>,
         output_pins: usize,
     ) {
         let counts = &mut self.counts;
         let now = Instant::now();
         counts.watching[output_pins - 1] += now - slept_at;
-        let mut counters = counters.iter().zip(slots);
         if pac::EGU1.events_triggered(EGU_UNKNOWN_KEY).read() != 0 {
             counts.unknown_key_wakes += 1;
-        } else if (counters.clone()).any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence()) {
+        } else if counting
+            .slots()
+            .any(|(counter, slot)| slot.key.pressed() && counter.hit_confirmed_absence())
+        {
             counts.release_wakes += 1;
-        } else if counters.any(|(counter, slot)| slot.key.active() && counter.hit_first_absence()) {
+        } else if counting
+            .slots()
+            .any(|(counter, slot)| slot.key.active() && counter.hit_first_absence())
+        {
             // Only keys that read pressed have the first absence armed.
             counts.first_absence_wakes += 1;
         } else if deadline.is_some_and(|at| at <= now) {

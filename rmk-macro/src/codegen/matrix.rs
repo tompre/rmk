@@ -260,16 +260,14 @@ pub(crate) fn expand_matrix_new(
                     col_pins,
                     ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
                         rtc: p.RTC2,
-                        timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
                         egu: p.EGU1,
+                        timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
+                        pulse_channels: (p.GPIOTE_CH0, p.GPIOTE_CH1, p.GPIOTE_CH2, p.GPIOTE_CH3),
+                        ppi_groups: (p.PPI_GROUP0, p.PPI_GROUP1, p.PPI_GROUP2, p.PPI_GROUP3),
+                        sense_channels: (p.GPIOTE_CH4, p.GPIOTE_CH5, p.GPIOTE_CH6, p.GPIOTE_CH7),
                         ppi_channels: (
                             p.PPI_CH0, p.PPI_CH1, p.PPI_CH2, p.PPI_CH3, p.PPI_CH4, p.PPI_CH5, p.PPI_CH6, p.PPI_CH7, p.PPI_CH8,
                             p.PPI_CH9, p.PPI_CH10, p.PPI_CH11, p.PPI_CH12, p.PPI_CH13, p.PPI_CH14, p.PPI_CH15, p.PPI_CH16,
-                        ),
-                        ppi_groups: (p.PPI_GROUP0, p.PPI_GROUP1, p.PPI_GROUP2, p.PPI_GROUP3),
-                        gpiote_channels: (
-                            p.GPIOTE_CH0, p.GPIOTE_CH1, p.GPIOTE_CH2, p.GPIOTE_CH3, p.GPIOTE_CH4, p.GPIOTE_CH5, p.GPIOTE_CH6,
-                            p.GPIOTE_CH7,
                         ),
                     },
                     Irqs,
