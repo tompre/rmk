@@ -70,6 +70,21 @@ pub struct Matrix<
     /// Re-scan needed flag
     #[cfg(feature = "async_matrix")]
     rescan_needed: bool,
+    /// Scan-rate measurement for a test build.
+    rate: ScanRate,
+}
+
+/// Scan-rate measurement for a test build: complete scans and CPU cycles in the current one-minute window. The cycle
+/// counter stops while the CPU sleeps, so the cycle averages count only the time the CPU runs.
+#[derive(Default)]
+struct ScanRate {
+    scans: u32,
+    window_start_ms: u32,
+    /// Cycles from the end of one scan-interval timer to the start of the next: the scan itself.
+    scan_cycles: u64,
+    /// Cycles spent awaiting the scan-interval timer: the yield to the executor and everything it polls.
+    timer_cycles: u64,
+    timer_end: u32,
 }
 
 impl<
@@ -243,6 +258,16 @@ where
             scan_pos: (0, 0),
             #[cfg(feature = "async_matrix")]
             rescan_needed: false,
+            rate: {
+                // The test build owns the cycle counter; nothing else in the firmware uses it.
+                let mut core = unsafe { cortex_m::Peripherals::steal() };
+                core.DCB.enable_trace();
+                core.DWT.enable_cycle_counter();
+                ScanRate {
+                    timer_end: cortex_m::peripheral::DWT::cycle_count(),
+                    ..ScanRate::default()
+                }
+            },
         }
     }
 }
@@ -339,27 +364,42 @@ where
                 self.rescan_needed = false;
             }
             #[cfg(not(feature = "async_matrix"))]
-            Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
-            // Scan-rate measurement for a test build: log the average rate of complete scans every minute. The
-            // clock is read only every 1024 scans, so reading it barely slows the scan.
             {
-                use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-                static SCANS: AtomicU32 = AtomicU32::new(0);
-                static WINDOW_START_MS: AtomicU32 = AtomicU32::new(0);
-                let scans = SCANS.fetch_add(1, Relaxed) + 1;
-                if scans % 1024 == 0 {
-                    let now = embassy_time::Instant::now().as_millis() as u32;
-                    let elapsed = now.wrapping_sub(WINDOW_START_MS.load(Relaxed));
-                    if elapsed >= 60_000 {
-                        info!(
-                            "matrix: {} complete scans/s on average over the last {} ms ({} scans)",
-                            u64::from(scans) * 1000 / u64::from(elapsed),
-                            elapsed,
-                            scans
-                        );
-                        SCANS.store(0, Relaxed);
-                        WINDOW_START_MS.store(now, Relaxed);
-                    }
+                use cortex_m::peripheral::DWT;
+                let rate = &mut self.rate;
+                let timer_start = DWT::cycle_count();
+                rate.scan_cycles += u64::from(timer_start.wrapping_sub(rate.timer_end));
+                Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
+                rate.timer_end = DWT::cycle_count();
+                rate.timer_cycles += u64::from(rate.timer_end.wrapping_sub(timer_start));
+            }
+            // Log the averages every minute. The clock is read only every 1024 scans, so reading it barely slows the
+            // scan.
+            self.rate.scans += 1;
+            if self.rate.scans % 1024 == 0 {
+                let rate = &mut self.rate;
+                let now = embassy_time::Instant::now().as_millis() as u32;
+                let elapsed = now.wrapping_sub(rate.window_start_ms);
+                if elapsed >= 60_000 {
+                    let scans = u64::from(rate.scans);
+                    // The CPU runs at 64 MHz: 64 cycles per µs. Hundredths of a µs, as the log has no floats.
+                    let avg = |cycles: u64| cycles * 100 / 64 / scans;
+                    let (scan, timer) = (avg(rate.scan_cycles), avg(rate.timer_cycles));
+                    info!(
+                        "matrix: {} complete scans/s over the last {} ms ({} scans); per scan: scan {}.{:02} µs, timer {}.{:02} µs",
+                        scans * 1000 / u64::from(elapsed),
+                        elapsed,
+                        scans,
+                        scan / 100,
+                        scan % 100,
+                        timer / 100,
+                        timer % 100
+                    );
+                    *rate = ScanRate {
+                        window_start_ms: now,
+                        timer_end: rate.timer_end,
+                        ..ScanRate::default()
+                    };
                 }
             }
             self.scan_pos = (0, 0);
