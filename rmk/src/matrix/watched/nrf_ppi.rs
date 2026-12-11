@@ -25,7 +25,6 @@
 //!   them while the channels run.
 
 use core::future::{pending, poll_fn};
-use core::iter::once;
 use core::marker::PhantomData;
 use core::task::Poll;
 
@@ -45,7 +44,7 @@ use frunk::hlist::{HCons, HList, HNil};
 use futures::future::Either;
 use heapless::Vec;
 
-use super::{DEBOUNCE_MS, KeySet, KeyWatcher, WatchedKey, WatchedMatrixDriver, WatcherFull};
+use super::{DEBOUNCE_MS, KeyWatcher, WatchedKey, WatchedMatrixDriver, WatcherFull};
 use crate::event::KeyPos;
 
 #[cfg(feature = "ppi_stats")]
@@ -75,6 +74,24 @@ pub struct PpiMatrixDriver<const ROW: usize, const COL: usize> {
 struct MatrixPins<const ROW: usize, const COL: usize> {
     rows: [PpiInputPin; ROW],
     cols: [PpiOutputPin; COL],
+}
+
+impl<const ROW: usize, const COL: usize> MatrixPins<ROW, COL> {
+    /// Sleep until an input pin that isn't in `watched` goes HIGH. The watched input pins pulse every cycle, so
+    /// they would end the wait at once. `each_mut` hands out the pins in row order.
+    async fn wait_for_unwatched_high(&mut self, watched: &[u8]) {
+        let mut row = 0;
+        select_array(self.rows.each_mut().map(|row_pin| {
+            let is_watched = lists(watched, row);
+            row += 1;
+            if is_watched {
+                Either::Left(pending())
+            } else {
+                Either::Right(row_pin.pin.wait_for_high())
+            }
+        }))
+        .await;
+    }
 }
 
 /// The peripherals the PPI loop runs on. Window `g` uses the `g`th pulse channel and PPI group, and input pin `i`
@@ -139,7 +156,7 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
                 "the PPI matrix needs a debounce time of at least 2 ms"
             );
         }
-        for Counter(timer) in COUNTERS {
+        for &Counter(timer) in &COUNTERS {
             timer
                 .mode()
                 .write(|w| w.set_mode(pac::timer::vals::Mode::LowPowerCounter));
@@ -153,7 +170,7 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
                 .cc(Counter::CC_FIRST_ABSENCE)
                 .write_value(Counter::FIRST_ABSENCE_COUNT);
         }
-        for irq in INTERRUPTS {
+        for &irq in &INTERRUPTS {
             irq.set_priority(PRIORITY);
             irq.unpend();
             unsafe { irq.enable() };
@@ -187,24 +204,18 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
     }
 }
 
-impl<const ROW: usize, const COL: usize, const WORDS: usize> WatchedMatrixDriver<ROW, WORDS>
-    for PpiMatrixDriver<ROW, COL>
-{
+impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMatrixDriver<ROW, COL> {
     type KeyWatcher<'a> = PpiKeyWatcher<'a, ROW, COL>;
 
-    fn scan(&mut self) -> KeySet<ROW, WORDS> {
-        let mut active = KeySet::EMPTY;
-        for (col, col_pin) in self.pins.cols.iter_mut().enumerate() {
+    fn scan(&mut self) -> [[bool; ROW]; COL] {
+        let mut active = [[false; ROW]; COL];
+        for (col_pin, active) in self.pins.cols.iter_mut().zip(&mut active) {
             // Let the input pins discharge through the pull-downs (< 1 µs) from the previous output pin.
             cortex_m::asm::delay(64);
             // Reading a GPIO takes longer than an input pin needs to rise.
             col_pin.pin.set_high();
-            for (row, row_pin) in self.pins.rows.iter().enumerate() {
-                let pos = KeyPos {
-                    row: row as u8,
-                    col: col as u8,
-                };
-                active.set(pos.into(), row_pin.pin.is_high());
+            for (row_pin, active) in self.pins.rows.iter().zip(active) {
+                *active = row_pin.pin.is_high();
             }
             col_pin.pin.set_low();
         }
@@ -215,7 +226,7 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> WatchedMatrixDriver
         for col_pin in &mut self.pins.cols {
             col_pin.pin.set_high();
         }
-        select_array(self.pins.rows.each_mut().map(|row_pin| row_pin.pin.wait_for_high())).await;
+        self.pins.wait_for_unwatched_high(&[]).await;
         for col_pin in &mut self.pins.cols {
             col_pin.pin.set_low();
         }
@@ -229,10 +240,10 @@ impl<const ROW: usize, const COL: usize, const WORDS: usize> WatchedMatrixDriver
         for (pos, key) in keys {
             // There is one counter per slot.
             watched.slots.push(Slot { pos, key }).map_err(|_| WatcherFull)?;
-            if !watched.outputs.contains(&pos.col) {
+            if !lists(&watched.outputs, pos.col) {
                 watched.outputs.push(pos.col).ok();
             }
-            if !watched.inputs.contains(&pos.row) {
+            if !lists(&watched.inputs, pos.row) {
                 watched.inputs.push(pos.row).ok();
             }
         }
@@ -249,12 +260,12 @@ pub struct PpiKeyWatcher<'d, const ROW: usize, const COL: usize> {
 }
 
 impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, COL> {
-    async fn watch(self) -> impl IntoIterator<Item = (KeyPos, Option<u8>)> {
+    async fn watch(self, mut sampled: impl FnMut(KeyPos, Option<u8>)) {
         let driver = &mut *self.driver;
-        let clock = driver.clock.stopped().await;
+        let clock = driver.clock.stopped();
         // Output pins of unwatched keys stay HIGH, so a press on one raises its input pin.
         for (col, col_pin) in driver.pins.cols.iter_mut().enumerate() {
-            if !self.watched.outputs.contains(&(col as u8)) {
+            if !lists(&self.watched.outputs, col as u8) {
                 col_pin.pin.set_high();
             }
         }
@@ -278,7 +289,7 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
         // which hides the edges of the watched keys on it.
         // Only the sleep counts, not the setup before it, so a press debounce never ends early.
         let slept = (woke_at - slept_at).as_millis().min(DEBOUNCE_MS.into()) as u8;
-        let time_left = counting.slots(&self.watched.slots).map(|(counter, slot)| {
+        for (counter, slot) in counting.slots(&self.watched.slots) {
             let masked = driver.pins.rows[slot.pos.row as usize].pin.is_high();
             let time_left = match slot.key {
                 WatchedKey::Held | WatchedKey::Releasing(_) => {
@@ -295,12 +306,10 @@ impl<const ROW: usize, const COL: usize> KeyWatcher for PpiKeyWatcher<'_, ROW, C
                 }
                 WatchedKey::Pressing(left) => Some(left.saturating_sub(slept)),
             };
-            (slot.pos, time_left)
-        });
-        let time_left = time_left.collect::<Vec<_, MAX_SLOTS>>();
+            sampled(slot.pos, time_left);
+        }
         #[cfg(feature = "ppi_stats")]
         driver.stats.log_if_due();
-        time_left
     }
 }
 
@@ -369,20 +378,8 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
                 Poll::Pending
             }
         });
-        // A press of an unwatched key raises its input pin, as its output pin is HIGH. The watched input
-        // pins pulse every cycle, so their futures never complete. `each_mut` hands out the pins in row
-        // order.
-        let watched = &self.watched.inputs;
-        let mut row = 0;
-        let unwatched_press = select_array(self.pins.rows.each_mut().map(|row_pin| {
-            let is_watched = watched.contains(&row);
-            row += 1;
-            if is_watched {
-                Either::Left(pending())
-            } else {
-                Either::Right(row_pin.pin.wait_for_high())
-            }
-        }));
+        // A press of an unwatched key raises its input pin, as its output pin is HIGH.
+        let unwatched_press = self.pins.wait_for_unwatched_high(&self.watched.inputs);
         let deadline = match deadline {
             Some(at) => Either::Left(Timer::at(at)),
             None => Either::Right(pending()),
@@ -412,6 +409,15 @@ struct Watched {
     slots: Vec<Slot, MAX_SLOTS, u8>,
     outputs: Vec<u8, MAX_SLOTS, u8>,
     inputs: Vec<u8, MAX_SLOTS, u8>,
+}
+
+/// Whether `pins` lists `pin`.
+#[expect(
+    clippy::manual_contains,
+    reason = "`<[u8]>::contains` compiles to a memchr routine several times the size of this loop"
+)]
+fn lists(pins: &[u8], pin: u8) -> bool {
+    pins.iter().any(|&listed| listed == pin)
 }
 
 /// EGU1 event that hands the PPI loop to the next output pin.
@@ -468,13 +474,18 @@ impl PpiResources<'_> {
             // Pulse end: drive the output pin LOW and COUNT every watched key on it, two tasks per link. An
             // input edge earlier in the window has already cleared a present key's counter, so COUNT leaves it
             // at 1.
-            let mut pulse_end_tasks = once(window.pulse.task_clr()).chain(
-                (COUNTERS.iter().zip(&watched.slots))
-                    .filter(|(_, slot)| slot.pos.col == col)
-                    .map(|(counter, _)| counter.0.tasks_count()),
-            );
-            while let Some(task) = pulse_end_tasks.next() {
-                link(pulse_end, task, pulse_end_tasks.next(), g)?;
+            let mut unlinked = Some(window.pulse.task_clr());
+            for (counter, slot) in COUNTERS.iter().zip(&watched.slots) {
+                if slot.pos.col == col {
+                    let count = counter.0.tasks_count();
+                    match unlinked.take() {
+                        Some(task) => link(pulse_end, task, Some(count), g)?,
+                        None => unlinked = Some(count),
+                    }
+                }
+            }
+            if let Some(task) = unlinked {
+                link(pulse_end, task, None, g)?;
             }
 
             // Next window: hand over to the next output pin. A group's channels don't fire on the event that
@@ -576,7 +587,7 @@ impl<'a> Counting<'a> {
 impl Drop for Counting<'_> {
     /// Shut every counter down. SHUTDOWN does nothing to a TIMER that didn't start.
     fn drop(&mut self) {
-        for Counter(timer) in COUNTERS {
+        for &Counter(timer) in &COUNTERS {
             timer.intenclr().write(|w| {
                 w.set_compare(Counter::CC_FIRST_ABSENCE, true);
                 w.set_compare(Counter::CC_CONFIRMED_ABSENCE, true);
@@ -621,8 +632,8 @@ impl WindowClock {
     const CC_PULSE_END: usize = 0;
     /// Compare channel that ends the window.
     const CC_WINDOW_END: usize = 1;
-    /// RTC2 tasks take effect up to ~46 µs late. Two ticks cover it.
-    const TASK_DELAY: Duration = Duration::from_micros(62);
+    /// RTC2 tasks take effect up to ~46 µs late. Two ticks (62 µs) at 64 MHz cover it.
+    const TASK_DELAY_CYCLES: u32 = 62 * 64;
 
     fn new(rtc: Peri<'static, peripherals::RTC2>) -> Self {
         let regs = pac::RTC2;
@@ -636,9 +647,10 @@ impl WindowClock {
         Self(rtc)
     }
 
-    /// Wait until RTC2 has stopped: the last watch's STOP may not have landed yet.
-    async fn stopped(&mut self) -> StoppedClock<'_> {
-        Timer::after(Self::TASK_DELAY).await;
+    /// Wait until RTC2 has stopped: the last watch's STOP may not have landed yet. Spinning costs 62 µs per watch,
+    /// but less code than a timer.
+    fn stopped(&mut self) -> StoppedClock<'_> {
+        cortex_m::asm::delay(Self::TASK_DELAY_CYCLES);
         StoppedClock(PhantomData)
     }
 }
@@ -873,19 +885,33 @@ macro_rules! counter_timers {
         {
         }
 
-        counter_timers!(@wake $($timer => $timer,)* EGU1_SWI1 => EGU1,);
-    };
-    (@wake $($irq:ident => $peripheral:ident,)*) => {$(
-        impl Handler<typelevel::$irq> for PpiInterruptHandler {
+        $(
+            impl Handler<typelevel::$timer> for PpiInterruptHandler {
+                unsafe fn on_interrupt() {
+                    wake();
+                }
+            }
+        )*
+
+        impl Handler<typelevel::EGU1_SWI1> for PpiInterruptHandler {
             unsafe fn on_interrupt() {
-                // The events stay set for the driver to read.
-                pac::$peripheral.intenclr().write(|w| w.0 = u32::MAX);
-                // Flush the write so the interrupt doesn't pend again on return.
-                pac::$peripheral.intenclr().read();
-                WAKER.wake();
+                wake();
             }
         }
-    )*};
+    };
+}
+
+/// Disable every interrupt the driver uses and wake it. Any of them ends the sleep, and the events stay set for the
+/// driver to read. Not inlined, so the interrupts share one copy.
+#[inline(never)]
+fn wake() {
+    for &Counter(timer) in &COUNTERS {
+        timer.intenclr().write(|w| w.0 = u32::MAX);
+    }
+    pac::EGU1.intenclr().write(|w| w.0 = u32::MAX);
+    // Flush the writes so the interrupt doesn't pend again on return.
+    pac::EGU1.intenclr().read();
+    WAKER.wake();
 }
 
 counter_timers!(TIMER1, TIMER2, TIMER3, TIMER4);
