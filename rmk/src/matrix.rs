@@ -1,5 +1,6 @@
 #[cfg(feature = "async_matrix")]
 use embassy_futures::select::select_array;
+#[cfg(feature = "async_matrix")]
 use embassy_time::Timer;
 use embedded_hal::digital::{InputPin, OutputPin};
 use rmk_macro::input_device;
@@ -13,6 +14,8 @@ use crate::input_device::InputDevice;
 #[cfg(feature = "host_lock")]
 pub use crate::keymap::MatrixState;
 pub mod bidirectional_matrix;
+#[cfg(feature = "_nrf")]
+pub mod fast;
 pub mod direct_pin;
 pub mod hc595_matrix;
 
@@ -77,14 +80,81 @@ pub struct Matrix<
 /// Scan-rate measurement for a test build: complete scans and CPU cycles in the current one-minute window. The cycle
 /// counter stops while the CPU sleeps, so the cycle averages count only the time the CPU runs.
 #[derive(Default)]
-struct ScanRate {
+pub(crate) struct ScanRate {
+    label: &'static str,
     scans: u32,
     window_start_ms: u32,
-    /// Cycles from the end of one scan-interval timer to the start of the next: the scan itself.
+    /// Cycles from the end of one yield to the start of the next: the scan itself.
     scan_cycles: u64,
-    /// Cycles spent awaiting the scan-interval timer: the yield to the executor and everything it polls.
-    timer_cycles: u64,
-    timer_end: u32,
+    /// Cycles spent in the yield: the executor and everything it polls.
+    yield_cycles: u64,
+    yield_end: u32,
+}
+
+impl ScanRate {
+    pub(crate) fn new(label: &'static str) -> Self {
+        // The test build owns the cycle counter; nothing else in the firmware uses it.
+        #[cfg(target_arch = "arm")]
+        {
+            let mut core = unsafe { cortex_m::Peripherals::steal() };
+            core.DCB.enable_trace();
+            core.DWT.enable_cycle_counter();
+        }
+        Self {
+            label,
+            yield_end: Self::cycles(),
+            ..Self::default()
+        }
+    }
+
+    /// The CPU cycle counter; 0 on the host, where the tests run.
+    fn cycles() -> u32 {
+        #[cfg(target_arch = "arm")]
+        return cortex_m::peripheral::DWT::cycle_count();
+        #[cfg(not(target_arch = "arm"))]
+        0
+    }
+
+    /// Yield to the executor after a complete scan, and log the averages every minute. The clock is read only every
+    /// 1024 scans, so reading it barely slows the scan.
+    pub(crate) async fn yield_after_scan(&mut self) {
+        let yield_start = Self::cycles();
+        self.scan_cycles += u64::from(yield_start.wrapping_sub(self.yield_end));
+        embassy_futures::yield_now().await;
+        self.yield_end = Self::cycles();
+        self.yield_cycles += u64::from(self.yield_end.wrapping_sub(yield_start));
+
+        self.scans += 1;
+        if self.scans % 1024 != 0 {
+            return;
+        }
+        let now = embassy_time::Instant::now().as_millis() as u32;
+        let elapsed = now.wrapping_sub(self.window_start_ms);
+        if elapsed < 60_000 {
+            return;
+        }
+        let scans = u64::from(self.scans);
+        // The CPU runs at 64 MHz: 64 cycles per µs. Hundredths of a µs, as the log has no floats.
+        let avg = |cycles: u64| cycles * 100 / 64 / scans;
+        let (scan, yielded) = (avg(self.scan_cycles), avg(self.yield_cycles));
+        info!(
+            "{}: {} complete scans/s over the last {} ms ({} scans); per scan: scan {}.{:02} µs, yield {}.{:02} µs",
+            self.label,
+            scans * 1000 / u64::from(elapsed),
+            elapsed,
+            scans,
+            scan / 100,
+            scan % 100,
+            yielded / 100,
+            yielded % 100
+        );
+        *self = Self {
+            label: self.label,
+            window_start_ms: now,
+            yield_end: self.yield_end,
+            ..Self::default()
+        };
+    }
 }
 
 impl<
@@ -258,16 +328,7 @@ where
             scan_pos: (0, 0),
             #[cfg(feature = "async_matrix")]
             rescan_needed: false,
-            rate: {
-                // The test build owns the cycle counter; nothing else in the firmware uses it.
-                let mut core = unsafe { cortex_m::Peripherals::steal() };
-                core.DCB.enable_trace();
-                core.DWT.enable_cycle_counter();
-                ScanRate {
-                    timer_end: cortex_m::peripheral::DWT::cycle_count(),
-                    ..ScanRate::default()
-                }
-            },
+            rate: ScanRate::new("matrix"),
         }
     }
 }
@@ -363,46 +424,9 @@ where
                 }
                 self.rescan_needed = false;
             }
+            // Scan-rate test build: a plain yield instead of the scan-interval timer.
             #[cfg(not(feature = "async_matrix"))]
-            {
-                use cortex_m::peripheral::DWT;
-                let rate = &mut self.rate;
-                let timer_start = DWT::cycle_count();
-                rate.scan_cycles += u64::from(timer_start.wrapping_sub(rate.timer_end));
-                // Scan-rate test build: a plain yield instead of the scan-interval timer, to measure the timer's cost.
-                embassy_futures::yield_now().await;
-                rate.timer_end = DWT::cycle_count();
-                rate.timer_cycles += u64::from(rate.timer_end.wrapping_sub(timer_start));
-            }
-            // Log the averages every minute. The clock is read only every 1024 scans, so reading it barely slows the
-            // scan.
-            self.rate.scans += 1;
-            if self.rate.scans % 1024 == 0 {
-                let rate = &mut self.rate;
-                let now = embassy_time::Instant::now().as_millis() as u32;
-                let elapsed = now.wrapping_sub(rate.window_start_ms);
-                if elapsed >= 60_000 {
-                    let scans = u64::from(rate.scans);
-                    // The CPU runs at 64 MHz: 64 cycles per µs. Hundredths of a µs, as the log has no floats.
-                    let avg = |cycles: u64| cycles * 100 / 64 / scans;
-                    let (scan, timer) = (avg(rate.scan_cycles), avg(rate.timer_cycles));
-                    info!(
-                        "matrix: {} complete scans/s over the last {} ms ({} scans); per scan: scan {}.{:02} µs, timer {}.{:02} µs",
-                        scans * 1000 / u64::from(elapsed),
-                        elapsed,
-                        scans,
-                        scan / 100,
-                        scan % 100,
-                        timer / 100,
-                        timer % 100
-                    );
-                    *rate = ScanRate {
-                        window_start_ms: now,
-                        timer_end: rate.timer_end,
-                        ..ScanRate::default()
-                    };
-                }
-            }
+            self.rate.yield_after_scan().await;
             self.scan_pos = (0, 0);
         }
     }

@@ -1,5 +1,6 @@
 pub mod default_debouncer;
 pub mod fast_debouncer;
+pub mod parallel_debouncer;
 
 /// Registered state of a matrix key after debouncing.
 #[derive(Clone, Copy, Debug, Default)]
