@@ -76,6 +76,9 @@ pub use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as RawMutex;
 #[cfg(cortex_m)]
 pub use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex as RawMutex;
 pub use embassy_time;
+// Generated code builds the PPI matrix's peripheral lists with `frunk::hlist!`.
+#[cfg(feature = "nrf52840")]
+pub use frunk;
 pub use futures;
 pub use heapless;
 // Re-exported here so generated code from `#[rmk_keyboard]` and pure-Rust API
