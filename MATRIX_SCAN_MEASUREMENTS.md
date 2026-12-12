@@ -207,6 +207,45 @@ Per held-key scan, about 57,800 scans per minute:
 - The ~11 µs per sleep is most likely the chip's sleep entry and wake-up sequence with the CPU clock running; which
   part, and whether it draws active current, is unknown.
 
+## Current draw
+
+Supply current of the central with a multimeter, matrix, BLE and USB transports in their own tasks (as in run C),
+USB unplugged, both BLE links connected, sleep mode. One key on the central is held by a wire between its row and
+column pins. The scan interval and the instruction cache switch at runtime per 120 s window, so all windows share one
+BLE state. CPU busy time is `CYCCNT` over the window; scans count complete matrix scans.
+
+### Results
+
+| Interval | Cache | Scans/s | CPU busy | Busy per scan | Current |
+|---|---|---|---|---|---|
+| 500 µs | off | 1,820 | 13.9 % | 76 µs | 1.000 mA |
+| 500 µs | on | 1,820 | 12.4 % | 68 µs | 1.000 mA |
+| 1 ms | off | 964 | 7.4 % | 77 µs | 0.760 mA |
+| 1 ms | on | 964 | 6.7 % | 70 µs | 0.760 mA |
+| 2 ms | off | 489 | 3.8 % | 78 µs | 0.449 mA |
+| 2 ms | on | 489 | 3.5 % | 72 µs | 0.449 mA |
+| no key, 500 µs and 1 ms | off and on | – | – | – | 0.05 mA |
+
+### Facts
+
+- The scan period is the interval plus 40–50 µs (549, 1038 and 2045 µs), because the timer starts after each scan.
+- CPU busy time is almost all matrix wakes: about 76 µs per scan and close to zero background in sleep mode.
+- The instruction cache cuts CPU busy time by about 9% and changes the current by nothing the meter shows.
+- With no key pressed, the polling matrix waits for a pin interrupt, so the interval doesn't matter; 0.05 mA is the
+  BLE sleep-mode baseline.
+- Above that baseline the current isn't linear in the scan rate: 0.40 mA at 489 scans/s (0.82 µC per scan),
+  0.71 mA at 964 (0.74 µC), 0.95 mA at 1,820 (0.52 µC).
+
+### Derived, not measured directly
+
+- At about 3–4 mA while the CPU runs, 76 µs of CPU time explains about 0.27 µC per scan, roughly a third of the
+  measured charge. The rest comes with each wake but isn't counted by `CYCCNT`: clock and regulator start-up and the
+  ~11 µs per real sleep. Removing wakes therefore saves more than the cycles show.
+- The instruction cache should have saved about 50 µA at 500 µs if the CPU current were unchanged. It saved nothing
+  measurable, so the cache's own current about cancels its saving.
+- The falling charge per scan suggests a fixed cost of about 0.08 mA while a key is held, or wake costs that shrink
+  when wakes come closer together. The data doesn't separate the two.
+
 ## Not measured yet
 
 - Without the BLE stack (a USB-only keyboard). The BLE host stack, split and MPSL tasks may be what makes each poll of
@@ -217,9 +256,7 @@ Per held-key scan, about 57,800 scans per minute:
 - The connection parameters of the PC link: RMK logs only the split link's, so per-link connection events can't be
   separated yet.
 - The peripheral half.
-- Current draw: the CPU share above should show up as current, but no current was measured. Same for the instruction
-  cache, which may have drawbacks that only a current measurement shows.
-- USB unplugged: every run so far had USB plugged in for the log.
+- Current draw awake (not in sleep mode), and the current of the PPI matrix with a key held.
 
 ## Reproducing
 
@@ -251,3 +288,8 @@ tom-split branch `poll-profile`:
 | tom-split `f982d01` | every interrupt timed through a RAM vector table | D–F |
 | tom-split `dbe0808` | constant latency mode | E |
 | tom-split `7eae115`, `9588fc2` | gap split around its interrupts, icache alternated per window, constant latency off | F |
+
+Current draw: RMK branch `t3/power-test` (worktree `~/.t3/worktrees/rmk/power-test`) on top of `01707a179`, matrix,
+BLE and USB transports in their own tasks, interval switchable at runtime; tom-split branch `power-test` (`699cad5`),
+which steps the windows after USB is unplugged and types markers and results over BLE, under the name
+`Tom-Split Test` with its own BLE addresses.
