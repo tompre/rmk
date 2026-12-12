@@ -52,8 +52,8 @@ consecutive windows.
 ## Derived, not measured directly
 
 - Any wake of the main task (a timer, a GPIO edge, a BLE event, a USB transfer) costs about 260 µs of CPU for polling
-  the other runners, before the runner that woke does its work. This assumes the other runners cost about the same
-  when the matrix isn't spinning; it wasn't measured with a quiet matrix.
+  the other runners, before the runner that woke does its work. The per-future profile below measured it directly,
+  with a quiet matrix: at least 308 µs per wake.
 - With a 1 ms scan interval, while the matrix scans continuously (without `async_matrix` always, with it while a key
   is held or debouncing), that is about 26–28% CPU (1 kHz × 260–284 µs), plus the scan and the timer.
 
