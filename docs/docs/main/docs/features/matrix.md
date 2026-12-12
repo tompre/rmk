@@ -29,6 +29,28 @@ Scan work and executor scheduling add to the period. Nonzero delays round
 up to the time driver's resolution; 125 µs requires a sufficiently fine
 timebase. Smaller gaps trade higher activity for more frequent sampling.
 
+### Hardware-debounced matrix (nRF52840)
+
+On the nRF52840, the `ppi` matrix debounces held keys in hardware, with PPI, so the CPU sleeps while keys are held
+instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 0.12 mA
+instead of 1.48 mA. It's a matrix type of its own, for col2row matrices with the `async_matrix` feature:
+
+```toml
+[matrix]
+matrix_type = "ppi"
+row_pins = ["P0_02", "P0_03"]
+col_pins = ["P0_04", "P0_05"]
+
+[rmk]
+# One sample per key per interval. At least 123 µs, and 214, 306 or 397 µs to hold keys on 2, 3 or 4 columns.
+matrix_scan_interval_us = 1000
+```
+
+It uses RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16 and PPI groups 0–3, so nothing else in the
+firmware can use them. It watches up to 4 held keys, on up to 4 columns. It takes no `debouncer` setting: it
+always debounces like the default debouncer. When more keys are held, or their wiring needs more PPI channels, it
+polls instead. See the [design notes](../development/ppi_matrix) for the details.
+
 ### Direct Pin Matrix
 
 Each key connects directly to its own GPIO pin, eliminating the matrix grid and the need for diodes. All key states are read simultaneously without scanning. This method requires a high number of GPIO pins, so it's best for small keyboards and macropads. In the Rust API this is [`rmk::matrix::direct_pin::DirectPinMatrix`](https://github.com/rmk-rs/rmk/blob/main/rmk/src/matrix/direct_pin.rs); see the [`rp2040_direct_pin`](https://github.com/rmk-rs/rmk/blob/main/examples/use_rust/rp2040_direct_pin/src/main.rs) example.

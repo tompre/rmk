@@ -37,7 +37,12 @@ col_pins = ["PD7", "PD8", "PD9"]
 
 # Debouncer mode: "default"(can be ignored) or "fast"
 # debouncer = "fast"
+
+# nRF52840 only: debounce held keys in hardware, so the CPU sleeps while they are held
+# ppi = true
 ```
+
+`ppi = true` has requirements of its own; see [Hardware-debounced matrix](../features/matrix#hardware-debounced-matrix-nrf52840).
 
 ### Finding GPIO Pin Names
 
@@ -59,7 +64,7 @@ GPIO pin names vary by microcontroller. Here are the correct formats for each su
 
 ### Matrix Type Configuration
 
-RMK supports two matrix types:
+RMK supports three matrix types:
 
 ```toml
 [matrix]
@@ -68,7 +73,12 @@ RMK supports two matrix types:
 
 # Or: direct pin connection (no matrix)
 matrix_type = "direct_pin"
+
+# Or, on the nRF52840: a normal matrix whose held keys are debounced in hardware, so the CPU sleeps while they are held
+matrix_type = "ppi"
 ```
+
+`"ppi"` takes `row_pins` and `col_pins` like `"normal"`, but has requirements of its own; see [Hardware-debounced matrix](../features/matrix#hardware-debounced-matrix-nrf52840).
 
 ### Direct Pin Configuration
 

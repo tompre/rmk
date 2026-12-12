@@ -32,6 +32,10 @@ col_pins = ["PIN_19", "PIN_20", "PIN_21"]
 # RMK uses col2row as the default matrix diode direction, if you want to use a row2col matrix, add `row2col = true`
 row2col = false
 
+# nRF52840 only: a normal col2row matrix whose held keys are debounced in hardware with PPI. It takes row_pins and
+# col_pins like "normal", needs the `async_matrix` feature and ignores `debouncer`
+matrix_type = "ppi"
+
 # Direct Pin Matrix is a Matrix of buttons connected directly to pins. It conflicts with the above.
 matrix_type = "direct_pin"
 direct_pins = [
@@ -46,6 +50,8 @@ direct_pin_low_active = true
 
 # Debouncer mode, "default" or "fast". Default is "default"
 debouncer = "default"
+# Debounce held keys in hardware with PPI: nRF52840 col2row matrices with `async_matrix` only. Default is false
+ppi = false
 # Bootmagic: jump to the chip's USB bootloader when the key at (row, col) is held at boot. Optional
 bootmagic = [0, 0]
 
