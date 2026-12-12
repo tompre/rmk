@@ -147,8 +147,9 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
                 "the PPI matrix needs a window and a sense channel per slot"
             );
             core::assert!(
-                WindowClock::CYCLE_TICKS >= WindowClock::SHORT_WINDOW_TICKS * MAX_SLOTS as u32,
-                "the first window needs at least 3 ticks"
+                WindowClock::CYCLE_TICKS
+                    >= WindowClock::SHORT_WINDOW_TICKS * (MAX_SLOTS as u32 - 1) + WindowClock::MIN_LONG_WINDOW_TICKS,
+                "the first window needs at least 4 ticks"
             );
             core::assert!(
                 Counter::CONFIRMED_ABSENCE_COUNT > Counter::FIRST_ABSENCE_COUNT,
@@ -362,7 +363,9 @@ impl<const ROW: usize, const COL: usize> Drop for Sampling<'_, ROW, COL> {
     fn drop(&mut self) {
         // Disabling the links stops the loop at once. The counters keep their values.
         pac::PPI.chenclr().write(|w| w.0 = self.ppi.channels.mask());
+        // Clear RTC2 with the stop, so the next watch writes its compares at a count of 0.
         pac::RTC2.tasks_stop().write_value(1);
+        pac::RTC2.tasks_clear().write_value(1);
         pac::EGU1.intenclr().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
         // Released GPIOTE channels give their pins back to GPIO, which drives the watched output pins LOW.
         let owned = self.ppi.pulse_channels.mask() | self.ppi.sense_channels.mask();
@@ -612,6 +615,9 @@ impl WindowClock {
     /// Ticks of each window after the first. A pulse starts one tick before its window ends, and a compare of 0
     /// right after CLEAR isn't reliable, so 3 ticks is the shortest window.
     const SHORT_WINDOW_TICKS: u32 = 3;
+    /// Ticks of the first window at least. The CPU writes its compares at a count of 0, and a compare written as
+    /// the count or the count + 1 may not fire (nRF52840 PS, RTC), so its pulse starts at 2 at the earliest.
+    const MIN_LONG_WINDOW_TICKS: u32 = 4;
     /// Compare channels of the short windows, set once: pulse start and window end.
     const CC_SHORT_PULSE: usize = 0;
     const CC_SHORT_END: usize = 1;
@@ -638,7 +644,7 @@ impl WindowClock {
         Self(rtc)
     }
 
-    /// Wait until RTC2 has stopped: the last watch's STOP may not have landed yet. Spinning costs 62 µs per watch,
+    /// Wait until RTC2 has stopped and cleared: the last watch's STOP and CLEAR may not have landed yet. Spinning costs 62 µs per watch,
     /// but less code than a timer.
     fn stopped(&mut self) -> StoppedClock<'_> {
         cortex_m::asm::delay(Self::TASK_DELAY_CYCLES);
@@ -661,7 +667,6 @@ impl<'a> StoppedClock<'a> {
         rtc.cc(WindowClock::CC_LONG_END).write(|w| w.set_compare(long_end));
         rtc.cc(WindowClock::CC_LONG_PULSE)
             .write(|w| w.set_compare(long_end - 1));
-        rtc.tasks_clear().write_value(1);
         rtc.tasks_start().write_value(1);
         RunningClock(PhantomData)
     }
