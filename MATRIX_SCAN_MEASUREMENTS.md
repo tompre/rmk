@@ -246,6 +246,16 @@ windows. The peripheral kept the polling matrix. "Wakes" counts passes of the ma
 | off | 0.117 mA | 2.13 ms/s | 0 |
 | on | 0.119 mA | 2.18 ms/s | 0 |
 
+A second run stepped the PPI cycle with the runtime scan interval (16, 32 and 64 RTC2 ticks), cache off, 30 s each.
+Each window starts with one forced wake (EGU1 unknown-key event) so the new cycle takes effect; it lands before the
+window's counting starts.
+
+| Cycle | Cycles/s | Current | Above no-key | CPU busy | Matrix wakes |
+|---|---|---|---|---|---|
+| 488 µs | 2,048 | 178 µA | 128 µA | 2.11 ms/s | 0 |
+| 977 µs | 1,024 | 118 µA | 68 µA | 2.11 ms/s | 0 |
+| 1.95 ms | 512 | 92 µA | 42 µA | 2.08 ms/s | 0 |
+
 - With one held key, the PPI matrix never woke the CPU. The CPU time left is the rest of the firmware, mostly BLE
   connection events in sleep mode.
 - A held key costs 0.067 mA above the no-key baseline, against 0.71 mA for the polling matrix at 1 ms and 0.40 mA at
@@ -259,6 +269,12 @@ windows. The peripheral kept the polling matrix. "Wakes" counts passes of the ma
   ~11 µs per real sleep. Removing wakes therefore saves more than the cycles show.
 - The instruction cache should have saved about 50 µA at 500 µs if the CPU current were unchanged. It saved nothing
   measurable, so the cache's own current about cancels its saving.
+- The PPI current is about linear in the cycle rate: roughly 55 nC per cycle plus about 10 µA fixed above the no-key
+  baseline, against 0.5–0.8 µC per scan for the polling matrix, so a PPI sample costs 10–15× less. Per held key above
+  baseline, PPI is 7× cheaper at 500 µs, 10× at 1 ms and 9.5× at 2 ms. PPI at 488 µs (178 µA) draws less than
+  polling at 2 ms (449 µA).
+- Part of the 55 nC per cycle is likely the drive pulse through the closed key into the input pin's pull-down (about
+  2 ticks, 61 µs, per cycle), the rest the peripheral clock starting for each PPI event. Neither is measured.
 - The PPI matrix's 0.067 mA is hardware, since the CPU doesn't wake. It matches the ~60 µA of the earlier PPI
   prototype; the 16 MHz clock that TIMER1–4, GPIOTE and PPI keep running is the likely cause, not measured.
 - The falling charge per scan suggests a fixed cost of about 0.08 mA while a key is held, or wake costs that shrink
