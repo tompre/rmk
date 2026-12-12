@@ -33,7 +33,7 @@ RMK's `DefaultDebouncer` reports a change once the new level has lasted `debounc
 With `C` watched output pins, each one gets a window. Windows 1 to C − 1 last 3 RTC2 ticks each; window 0 takes the rest of the 32-tick cycle. Each window ends with a one-tick pulse, so all pulses fall at the end of the cycle, and after a rewire every key is first sampled about one cycle after the CPU's scan.
 
 - **Window end.** A PPI-triggered RTC CLEAR lands one tick late, so a window that ends at compare `n` lasts `n + 1` ticks.
-  - Window 0 ends at `RTC2.CC3 = 32 − 3(C − 1) − 1`. Its link is in group 0.
+  - Window 0 ends at `RTC2.CC3 = 32 − 3(C − 1) − 1`. Its link is in group 0. It lasts at least 4 ticks: the CPU writes `CC2` and `CC3` at a count of 0, after clearing RTC2 with the last watch's STOP, and a compare written as the count or the count + 1 may not fire (nRF52840 PS, RTC).
   - Windows 1 to C − 1 end at `RTC2.CC1 = 2`. They share one link, which is in each of their groups.
   - Both links trigger `EGU1.TRIGGER0` and `RTC2.CLEAR`.
 - **Pulse start.** One tick before the window ends, the active group sets its output pin HIGH: on `RTC2.CC2 = CC3 − 1` in window 0, on `RTC2.CC0 = 1` in the others.
