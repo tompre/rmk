@@ -236,6 +236,22 @@ BLE state. CPU busy time is `CYCCNT` over the window; scans count complete matri
 - Above that baseline the current isn't linear in the scan rate: 0.40 mA at 489 scans/s (0.82 µC per scan),
   0.71 mA at 964 (0.74 µC), 0.95 mA at 1,820 (0.52 µC).
 
+### PPI matrix
+
+The same setup with the PPI matrix (`t3/ppi-matrix-small`) on the central, sampling at a fixed ~1 ms, in two 30 s
+windows. The peripheral kept the polling matrix. "Wakes" counts passes of the matrix loop.
+
+| Cache | Current | CPU busy | Matrix wakes |
+|---|---|---|---|
+| off | 0.117 mA | 2.13 ms/s | 0 |
+| on | 0.119 mA | 2.18 ms/s | 0 |
+
+- With one held key, the PPI matrix never woke the CPU. The CPU time left is the rest of the firmware, mostly BLE
+  connection events in sleep mode.
+- A held key costs 0.067 mA above the no-key baseline, against 0.71 mA for the polling matrix at 1 ms and 0.40 mA at
+  2 ms. With no key held, both matrices wait for a pin interrupt and draw the same.
+- The instruction cache makes no difference.
+
 ### Derived, not measured directly
 
 - At about 3–4 mA while the CPU runs, 76 µs of CPU time explains about 0.27 µC per scan, roughly a third of the
@@ -243,6 +259,8 @@ BLE state. CPU busy time is `CYCCNT` over the window; scans count complete matri
   ~11 µs per real sleep. Removing wakes therefore saves more than the cycles show.
 - The instruction cache should have saved about 50 µA at 500 µs if the CPU current were unchanged. It saved nothing
   measurable, so the cache's own current about cancels its saving.
+- The PPI matrix's 0.067 mA is hardware, since the CPU doesn't wake. It matches the ~60 µA of the earlier PPI
+  prototype; the 16 MHz clock that TIMER1–4, GPIOTE and PPI keep running is the likely cause, not measured.
 - The falling charge per scan suggests a fixed cost of about 0.08 mA while a key is held, or wake costs that shrink
   when wakes come closer together. The data doesn't separate the two.
 
@@ -256,7 +274,8 @@ BLE state. CPU busy time is `CYCCNT` over the window; scans count complete matri
 - The connection parameters of the PC link: RMK logs only the split link's, so per-link connection events can't be
   separated yet.
 - The peripheral half.
-- Current draw awake (not in sleep mode), and the current of the PPI matrix with a key held.
+- Current draw awake (not in sleep mode), and with more than one held key.
+- What the PPI matrix's 0.067 mA per held key is made of.
 
 ## Reproducing
 
@@ -292,4 +311,5 @@ tom-split branch `poll-profile`:
 Current draw: RMK branch `t3/power-test` (worktree `~/.t3/worktrees/rmk/power-test`) on top of `01707a179`, matrix,
 BLE and USB transports in their own tasks, interval switchable at runtime; tom-split branch `power-test` (`699cad5`),
 which steps the windows after USB is unplugged and types markers and results over BLE, under the name
-`Tom-Split Test` with its own BLE addresses.
+`Tom-Split Test` with its own BLE addresses. PPI matrix: RMK branch `t3/power-test-ppi` (`t3/power-test` with
+`t3/ppi-matrix-small` merged, counting matrix wakes) and tom-split branch `power-test-ppi` (`8721ed6`), central only.
