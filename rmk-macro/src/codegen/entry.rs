@@ -136,7 +136,7 @@ pub(crate) fn rmk_entry_select(
     spawned.insert(0, format_ident!("matrix"));
     let pool_size = proc_macro2::Literal::usize_unsuffixed(spawned.len());
     let spawned_tasks = spawned.iter().map(|runnable| {
-+        quote! {
+        quote! {
             let future = ::core::pin::pin!(async {
                 #runnable.run().await;
             });
