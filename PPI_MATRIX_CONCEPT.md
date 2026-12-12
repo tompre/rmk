@@ -30,11 +30,14 @@ RMK's `DefaultDebouncer` reports a change once the new level has lasted `debounc
 
 ## Scan cycle (hardware only)
 
-With `C` watched output pins, each one gets a window of `32 / C` RTC2 ticks.
+With `C` watched output pins, each one gets a window. Windows 1 to C − 1 last 3 RTC2 ticks each; window 0 takes the rest of the 32-tick cycle. Each window ends with a one-tick pulse, so all pulses fall at the end of the cycle, and after a rewire every key is first sampled about one cycle after the CPU's scan.
 
-- **Window end.** `RTC2.CC1 = 32/C − 1` triggers `EGU1.TRIGGER0` and `RTC2.CLEAR`. A CLEAR triggered through PPI lands one tick late, so the window lasts `32/C` ticks.
-- **Window start.** On `EGU1.TRIGGERED0`, the active group sets the next output pin HIGH, enables the next group and disables itself. The chain runs on an EGU event, as it did in prototype 2b, rather than directly on the RTC compare.
-- **Pulse end.** On `RTC2.CC0 = 1` (about 2 ticks into the window), the active group pulls its output pin LOW and fires `COUNT` on each counter for a key on that output pin.
+- **Window end.** A PPI-triggered RTC CLEAR lands one tick late, so a window that ends at compare `n` lasts `n + 1` ticks.
+  - Window 0 ends at `RTC2.CC3 = 32 − 3(C − 1) − 1`. Its link is in group 0.
+  - Windows 1 to C − 1 end at `RTC2.CC1 = 2`. They share one link, which is in each of their groups.
+  - Both links trigger `EGU1.TRIGGER0` and `RTC2.CLEAR`.
+- **Pulse start.** One tick before the window ends, the active group sets its output pin HIGH: on `RTC2.CC2 = CC3 − 1` in window 0, on `RTC2.CC0 = 1` in the others.
+- **Pulse end and next window.** On `EGU1.TRIGGERED0`, the active group pulls its output pin LOW, fires `COUNT` on each counter for a key on that output pin, enables the next group and disables itself. The chain runs on an EGU event, as it did in prototype 2b, rather than directly on the RTC compare. When one group is enabled and another disabled at the same time, the enable wins for a channel in both groups (nRF52840 PS, PPI), so the shared short-window link stays enabled from window 1 to window C − 1.
 - **Sense edge in window `k`.** The group has one channel per watched input pin `r`:
   - If a watched key sits at (k, r) and read pressed at the last scan, the channel clears that key's counter.
   - Otherwise it triggers `EGU1.TRIGGER1` to wake the CPU. Either an unwatched key was pressed, or a releasing key bounced. Without this channel, a third key inside the rectangle of two held keys would never be seen.
@@ -55,15 +58,16 @@ Software resets a counter to 1 with CLEAR followed by COUNT.
 
 ### PPI budget
 
-The channel count is 1 + Σ⌈(keys on drive + 1)/2⌉ + chain (1 if C = 1, else 2C) + C × (watched input pins).
+The channel count is window ends (1 if C = 1, else 2) + pulse starts (C) + Σ⌈(keys on drive + 1)/2⌉ + chain (0 if C = 1, else C) + C × (watched input pins).
 
 | Layout | Channels |
 |---|---|
 | 1 drive × 4 keys | 9 |
-| 2 keys, diagonal | 11 |
-| 2 × 2 full | 13 |
-| 4 drives on 1 input pin | 17 |
-| 3 keys, all distinct | 19, so software fallback |
+| 2 keys, diagonal | 12 |
+| 2 × 2 full | 14 |
+| 2 + 2 keys on 4 input pins | 18, so software fallback |
+| 4 drives on 1 input pin | 18, so software fallback |
+| 3 keys, all distinct | 20, so software fallback |
 
 ## Watching keys
 
@@ -99,8 +103,7 @@ A typical keystroke costs four wakes: PORT, press deadline, release start (first
 ## Known limits
 
 - **H1 is still unmeasured for this chain.** Scope the output pins with 2 and 3 watched drives.
-- **Three distinct keys use polling.** Three keys on distinct drive and input pins exceed the PPI budget, so the matrix falls back to software polling.
+- **Some layouts use polling.** Three keys on distinct drive and input pins, four keys on three or more drive pins, and 2 + 2 keys on four input pins exceed the PPI budget, so the matrix falls back to software polling.
 - **Late detection while a key is releasing.** A new key that masks a releasing held key is found at its first edge if that edge lands in the held key's window. Otherwise it is found at the confirmed release, up to `debounce_time` late.
 - **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix waits until 62 µs after STOP before it restarts.
-- **Early sample after each wake.** Each rewire starts with an immediate pulse on the first output pin. A key releasing on that pin gets one extra sample per wake, which shortens its release debounce by up to one cycle per wake.
 - **Minimum debounce time.** `debounce_time` must be at least 2 ms.
