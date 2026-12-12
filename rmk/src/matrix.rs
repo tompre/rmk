@@ -16,6 +16,11 @@ pub mod bidirectional_matrix;
 pub mod direct_pin;
 pub mod hc595_matrix;
 
+/// Power-test build: the scan interval, switchable at runtime, and the complete scans so far.
+pub static SCAN_INTERVAL_US: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(crate::MATRIX_SCAN_INTERVAL_US as u32);
+pub static SCANS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// MatrixTrait is the trait for keyboard matrix.
 ///
 /// The keyboard matrix is a 2D matrix of keys that scans physical switches and tracks pressed states.
@@ -329,7 +334,7 @@ where
             {
                 if self.rescan_needed {
                     // Bound active polling while retaining GPIO-only wake when idle.
-                    Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
+                    Timer::after_micros(u64::from(SCAN_INTERVAL_US.load(core::sync::atomic::Ordering::Relaxed))).await;
                 }
                 if !self.rescan_needed {
                     self.wait_for_key().await;
@@ -339,7 +344,8 @@ where
                 self.rescan_needed = false;
             }
             #[cfg(not(feature = "async_matrix"))]
-            Timer::after_micros(u64::from(crate::MATRIX_SCAN_INTERVAL_US)).await;
+            Timer::after_micros(u64::from(SCAN_INTERVAL_US.load(core::sync::atomic::Ordering::Relaxed))).await;
+            SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             self.scan_pos = (0, 0);
         }
     }
