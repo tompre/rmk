@@ -45,7 +45,7 @@ use futures::future::Either;
 use heapless::Vec;
 
 use super::{DEBOUNCE_MS, KeyStates, WatchedKey, WatchedMatrixDriver, WatcherFull};
-use crate::event::KeyPos;
+use rmk_types::key_position::KeyPos;
 
 #[cfg(feature = "ppi_stats")]
 mod stats;

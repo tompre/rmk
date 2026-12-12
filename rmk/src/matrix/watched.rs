@@ -3,10 +3,11 @@
 //! so the CPU doesn't wake every scan interval while keys are held.
 
 use embassy_time::Timer;
+use rmk_types::key_position::KeyPos;
 
 use crate::DEBOUNCE_THRESHOLD;
 use crate::core_traits::Runnable;
-use crate::event::{KeyPos, KeyboardEvent, publish_event_async};
+use crate::event::{KeyboardEvent, publish_event_async};
 
 #[cfg(feature = "nrf52840")]
 pub mod nrf_ppi;
