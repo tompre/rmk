@@ -46,6 +46,8 @@ direct_pin_low_active = true
 
 # Debouncer mode, "default" or "fast". Default is "default"
 debouncer = "default"
+# Debounce held keys in hardware with PPI: nRF52840 col2row matrices with `async_matrix` only. Default is false
+ppi = false
 # Bootmagic: jump to the chip's USB bootloader when the key at (row, col) is held at boot. Optional
 bootmagic = [0, 0]
 

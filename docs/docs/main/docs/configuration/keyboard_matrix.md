@@ -37,7 +37,12 @@ col_pins = ["PD7", "PD8", "PD9"]
 
 # Debouncer mode: "default"(can be ignored) or "fast"
 # debouncer = "fast"
+
+# nRF52840 only: debounce held keys in hardware, so the CPU sleeps while they are held
+# ppi = true
 ```
+
+`ppi = true` has requirements of its own; see [Hardware-debounced matrix](../features/matrix#hardware-debounced-matrix-nrf52840).
 
 ### Finding GPIO Pin Names
 
