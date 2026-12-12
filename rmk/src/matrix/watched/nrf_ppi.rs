@@ -595,8 +595,6 @@ impl Started<'_> {
 struct WindowClock(Peri<'static, peripherals::RTC2>);
 
 impl WindowClock {
-    /// RTC2 ticks per ~1 ms cycle at 32.768 kHz: 32 ticks of 30.5 µs.
-    const CYCLE_TICKS: u32 = 32_768 / 1000;
     /// Compare channel that ends the pulse, one tick into the window.
     const CC_PULSE_END: usize = 0;
     /// Compare channel that ends the window.
@@ -631,8 +629,11 @@ impl<'a> StoppedClock<'a> {
     /// Start cycles of `windows` windows from 0.
     fn start(self, windows: usize) -> RunningClock<'a> {
         // A PPI-triggered RTC CLEAR lands one tick late, so a window of `CC + 1` ticks keeps the cycle at
-        // about `CYCLE_TICKS` (30 ticks for 3 windows).
-        let window_ticks = WindowClock::CYCLE_TICKS / windows as u32;
+        // about one cycle (30 ticks for 3 windows).
+        // Power-test build: the cycle follows the scan interval, 32 ticks of 30.5 µs per ms. The counters count
+        // cycles, so debounce times scale with it.
+        let cycle_ticks = crate::matrix::SCAN_INTERVAL_US.load(core::sync::atomic::Ordering::Relaxed) * 32 / 1000;
+        let window_ticks = cycle_ticks / windows as u32;
         let rtc = pac::RTC2;
         rtc.cc(WindowClock::CC_WINDOW_END)
             .write(|w| w.set_compare(window_ticks - 1));
