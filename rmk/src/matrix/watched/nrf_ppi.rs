@@ -5,15 +5,16 @@
 //! - **Output pin**: a column, driven HIGH to scan it. **Input pin**: a row, with a pull-down.
 //! - **Slot**: the index of a watched key. Slot `i` counts in counter `i`.
 //! - **Cycle**: ~1 ms, one sample per watched key. RTC2 splits it into one **window** per watched
-//!   output pin. Each window starts with a short **pulse** on that output pin.
+//!   output pin: the first takes most of the cycle, the others 3 ticks each. Each window ends with a
+//!   one-tick **pulse** on its output pin, so all pulses fall at the end of the cycle.
 //! - A key is **present** in a cycle if its input pin rises during its output pin's pulse.
 //!
 //! The PPI routes each present key's input edge to CLEAR on its TIMER, and each pulse end to COUNT.
 //! So a TIMER counts the cycles since the key was last present, and its compares wake the CPU on the
 //! first absence and on a confirmed release. See `PPI_MATRIX_CONCEPT.md` for the full design.
 //!
-//! The PPI channels limit which keys fit: up to 4 keys on 1–2 output pins, keys on 3 output pins only if
-//! they use at most 2 input pins, and 4 output pins only if all keys share one input pin.
+//! The PPI channels limit which keys fit: up to 4 keys on 1–2 output pins, except 2 + 2 keys on 4 input pins,
+//! and 3 keys on 3 output pins if they use at most 2 input pins.
 //!
 //! The driver owns RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16 and PPI groups 0–3 through
 //! [`PpiPeripherals`], as HLists of zero-sized peripherals. It reads each one's number from its type, which compiles
@@ -116,12 +117,6 @@ impl PpiResources<'_> {
         }
     }
 
-    /// The PPI channel of the link that ends each window, the one link enabled in every window.
-    #[inline(always)]
-    fn window_end_channel(&self) -> usize {
-        self.channels.first()
-    }
-
     #[inline(always)]
     fn window(&self, g: usize) -> Window {
         Window {
@@ -150,6 +145,10 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
                     && <WindowGroups<'static> as HList>::LEN == MAX_SLOTS
                     && <SenseChannels<'static> as HList>::LEN == MAX_SLOTS,
                 "the PPI matrix needs a window and a sense channel per slot"
+            );
+            core::assert!(
+                WindowClock::CYCLE_TICKS >= WindowClock::SHORT_WINDOW_TICKS * MAX_SLOTS as u32,
+                "the first window needs at least 3 ticks"
             );
             core::assert!(
                 Counter::CONFIRMED_ABSENCE_COUNT > Counter::FIRST_ABSENCE_COUNT,
@@ -324,12 +323,10 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
         egu.events_triggered(EGU_UNKNOWN_KEY).write_value(0);
         egu.intenset().write(|w| w.set_triggered(EGU_UNKNOWN_KEY, true));
 
-        // Start the first window by hand: the PPI loop starts every later window from the one before.
+        // Start the first window by hand: the PPI loop starts every later window from the one before. Its pulse
+        // comes at the end of the cycle, so the first sample of every key is about a cycle after the CPU's scan.
         let clock = clock.start(watched.outputs.len());
-        pac::PPI.chenset().write(|w| w.0 = 1 << ppi.window_end_channel());
-        let first = ppi.window(0);
-        first.group.task_enable().write_value(1);
-        first.pulse.task_set().write_value(1);
+        ppi.window(0).group.task_enable().write_value(1);
         Self {
             pins,
             ppi,
@@ -413,23 +410,28 @@ impl PpiResources<'_> {
                 .write_value(fork.map_or(0, |fork| fork.as_ptr() as u32));
         }
 
-        // Window end: start the next window and restart RTC2. RTC events are synchronised from the 32 kHz
-        // domain, so the group chain runs on an EGU event instead.
-        let window_end = self.window_end_channel();
-        connect(
-            window_end,
-            rtc.events_compare(WindowClock::CC_WINDOW_END),
-            egu.tasks_trigger(EGU_NEXT_WINDOW),
-            Some(rtc.tasks_clear()),
-        );
-
-        let mut free = self.channels.mask() & !(1 << window_end);
         let windows = watched.outputs.len();
+        let mut free = self.channels.mask();
+        // Window end: start the next window and restart RTC2. RTC events are synchronised from the 32 kHz
+        // domain, so the group chain runs on an EGU event instead. The short windows share one link, in each of
+        // their groups: when a group enables the next one and disables itself at once, the enable wins for a
+        // link in both (nRF52840 PS, PPI).
+        let short_end = free.trailing_zeros() as usize;
+        if windows > 1 {
+            free &= free - 1;
+            connect(
+                short_end,
+                rtc.events_compare(WindowClock::CC_SHORT_END),
+                egu.tasks_trigger(EGU_NEXT_WINDOW),
+                Some(rtc.tasks_clear()),
+            );
+        }
+
         for (g, &col) in watched.outputs.iter().enumerate() {
             let window = self.window(g);
             // Connect the next free channel in this window. It joins the window's PPI group, which is enabled only
             // during the window.
-            let mut links = 0;
+            let mut links = if g == 0 { 0 } else { 1 << short_end };
             let mut link = |event: Reg<u32, RW>, task: Reg<u32, W>, fork: Option<Reg<u32, W>>| {
                 if free == 0 {
                     return Err(WatcherFull);
@@ -440,34 +442,44 @@ impl PpiResources<'_> {
                 links |= 1 << ch;
                 Ok(())
             };
-            let pulse_end = rtc.events_compare(WindowClock::CC_PULSE_END);
             let next_window = egu.events_triggered(EGU_NEXT_WINDOW);
 
-            // Pulse end: drive the output pin LOW and COUNT every watched key on it, two tasks per link. An
-            // input edge earlier in the window has already cleared a present key's counter, so COUNT leaves it
-            // at 1.
+            // Pulse start, one tick before the window ends. The first window takes the rest of the cycle, so all
+            // pulses fall at the end of it, and it ends on compares of its own.
+            let pulse_start = if g == 0 {
+                link(
+                    rtc.events_compare(WindowClock::CC_LONG_END),
+                    egu.tasks_trigger(EGU_NEXT_WINDOW),
+                    Some(rtc.tasks_clear()),
+                )?;
+                WindowClock::CC_LONG_PULSE
+            } else {
+                WindowClock::CC_SHORT_PULSE
+            };
+            link(rtc.events_compare(pulse_start), window.pulse.task_set(), None)?;
+
+            // Pulse end, with the window: drive the output pin LOW and COUNT every watched key on it, two tasks
+            // per link. An input edge during the pulse has already cleared a present key's counter, so COUNT
+            // leaves it at 1.
             let mut unlinked = Some(window.pulse.task_clr());
             for (counter, slot) in COUNTERS.iter().zip(&watched.slots) {
                 if slot.pos.col == col {
                     let count = counter.0.tasks_count();
                     match unlinked.take() {
-                        Some(task) => link(pulse_end, task, Some(count))?,
+                        Some(task) => link(next_window, task, Some(count))?,
                         None => unlinked = Some(count),
                     }
                 }
             }
             if let Some(task) = unlinked {
-                link(pulse_end, task, None)?;
+                link(next_window, task, None)?;
             }
 
             // Next window: hand over to the next output pin. A group's channels don't fire on the event that
             // enables them (hardware assumption H1).
-            if windows == 1 {
-                link(next_window, window.pulse.task_set(), None)?;
-            } else {
+            if windows > 1 {
                 let next = self.window((g + 1) % windows);
-                link(next_window, next.pulse.task_set(), Some(next.group.task_enable()))?;
-                link(next_window, window.group.task_disable(), None)?;
+                link(next_window, next.group.task_enable(), Some(window.group.task_disable()))?;
             }
 
             // Input edges: CLEAR the counter of the key that reads pressed at this output and input pin. Any
@@ -597,21 +609,31 @@ struct WindowClock(Peri<'static, peripherals::RTC2>);
 impl WindowClock {
     /// RTC2 ticks per ~1 ms cycle at 32.768 kHz: 32 ticks of 30.5 µs.
     const CYCLE_TICKS: u32 = 32_768 / 1000;
-    /// Compare channel that ends the pulse, one tick into the window.
-    const CC_PULSE_END: usize = 0;
-    /// Compare channel that ends the window.
-    const CC_WINDOW_END: usize = 1;
+    /// Ticks of each window after the first. A pulse starts one tick before its window ends, and a compare of 0
+    /// right after CLEAR isn't reliable, so 3 ticks is the shortest window.
+    const SHORT_WINDOW_TICKS: u32 = 3;
+    /// Compare channels of the short windows, set once: pulse start and window end.
+    const CC_SHORT_PULSE: usize = 0;
+    const CC_SHORT_END: usize = 1;
+    /// Compare channels of the first window, which takes the rest of the cycle: pulse start and window end.
+    const CC_LONG_PULSE: usize = 2;
+    const CC_LONG_END: usize = 3;
     /// RTC2 tasks take effect up to ~46 µs late. Two ticks (62 µs) at 64 MHz cover it.
     const TASK_DELAY_CYCLES: u32 = 62 * 64;
 
     fn new(rtc: Peri<'static, peripherals::RTC2>) -> Self {
         let regs = pac::RTC2;
         regs.prescaler().write(|w| w.set_prescaler(0));
-        regs.cc(Self::CC_PULSE_END).write(|w| w.set_compare(1));
+        // A PPI-triggered CLEAR lands one tick late, so a window ending at compare `n` lasts `n + 1` ticks.
+        regs.cc(Self::CC_SHORT_END)
+            .write(|w| w.set_compare(Self::SHORT_WINDOW_TICKS - 1));
+        regs.cc(Self::CC_SHORT_PULSE)
+            .write(|w| w.set_compare(Self::SHORT_WINDOW_TICKS - 2));
         // RTC events reach PPI only when routed.
         regs.evtenset().write(|w| {
-            w.set_compare(Self::CC_PULSE_END, true);
-            w.set_compare(Self::CC_WINDOW_END, true);
+            for cc in 0..4 {
+                w.set_compare(cc, true);
+            }
         });
         Self(rtc)
     }
@@ -628,14 +650,14 @@ impl WindowClock {
 struct StoppedClock<'a>(PhantomData<&'a mut WindowClock>);
 
 impl<'a> StoppedClock<'a> {
-    /// Start cycles of `windows` windows from 0.
+    /// Start cycles of `windows` windows from 0. The first window takes what the short ones leave of the cycle,
+    /// so every pulse falls at the end of the cycle.
     fn start(self, windows: usize) -> RunningClock<'a> {
-        // A PPI-triggered RTC CLEAR lands one tick late, so a window of `CC + 1` ticks keeps the cycle at
-        // about `CYCLE_TICKS` (30 ticks for 3 windows).
-        let window_ticks = WindowClock::CYCLE_TICKS / windows as u32;
+        let long_end = WindowClock::CYCLE_TICKS - WindowClock::SHORT_WINDOW_TICKS * (windows as u32 - 1) - 1;
         let rtc = pac::RTC2;
-        rtc.cc(WindowClock::CC_WINDOW_END)
-            .write(|w| w.set_compare(window_ticks - 1));
+        rtc.cc(WindowClock::CC_LONG_END).write(|w| w.set_compare(long_end));
+        rtc.cc(WindowClock::CC_LONG_PULSE)
+            .write(|w| w.set_compare(long_end - 1));
         rtc.tasks_clear().write_value(1);
         rtc.tasks_start().write_value(1);
         RunningClock(PhantomData)
