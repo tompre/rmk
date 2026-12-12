@@ -1,6 +1,6 @@
 //! Initialize matrix initialization boilerplate of RMK
 //!
-use quote::quote;
+use quote::{format_ident, quote};
 use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, UniBodyConfig,
@@ -26,6 +26,14 @@ pub(crate) fn expand_matrix_config(
                     matrix.row_pins.clone().unwrap(),
                     matrix.col_pins.clone().unwrap(),
                     matrix.row2col,
+                    async_matrix,
+                ));
+            }
+            MatrixType::Ppi => {
+                matrix_config.extend(expand_ppi_matrix_pins(
+                    &hardware.chip,
+                    matrix.row_pins.clone().unwrap(),
+                    matrix.col_pins.clone().unwrap(),
                     async_matrix,
                 ));
             }
@@ -55,6 +63,12 @@ pub(crate) fn expand_matrix_config(
                     split_config.central.matrix.row_pins.clone().unwrap(),
                     split_config.central.matrix.col_pins.clone().unwrap(),
                     split_config.central.matrix.row2col,
+                    async_matrix,
+                )),
+                MatrixType::Ppi => matrix_config.extend(expand_ppi_matrix_pins(
+                    &hardware.chip,
+                    split_config.central.matrix.row_pins.clone().unwrap(),
+                    split_config.central.matrix.col_pins.clone().unwrap(),
                     async_matrix,
                 )),
                 MatrixType::DirectPin => matrix_config.extend(expand_matrix_direct_pins(
@@ -115,7 +129,7 @@ pub(crate) fn expand_bootmagic_check(matrix: &MatrixConfig) -> proc_macro2::Toke
     let row = bm.0 as usize;
     let col = bm.1 as usize;
     match matrix.matrix_type {
-        MatrixType::Normal => {
+        MatrixType::Normal | MatrixType::Ppi => {
             let num_rows = matrix.row_pins.as_deref().map_or(0, <[_]>::len);
             let num_cols = matrix.col_pins.as_deref().map_or(0, <[_]>::len);
             if row >= num_rows || col >= num_cols {
@@ -221,5 +235,57 @@ pub(crate) fn expand_matrix_input_output_pins(
             #pin_initialization
             (input_pins, output_pins)
         };
+    }
+}
+
+/// Initialize the pins of a PPI matrix as `row_pins` and `col_pins`. Its pin wrappers record the pin numbers that
+/// GPIOTE needs.
+pub(crate) fn expand_ppi_matrix_pins(
+    chip: &ChipModel,
+    row_pins: Vec<String>,
+    col_pins: Vec<String>,
+    async_matrix: bool,
+) -> proc_macro2::TokenStream {
+    assert!(
+        chip.chip == "nrf52840" && async_matrix,
+        "matrix_type = \"ppi\" supports only the nRF52840, with the `async_matrix` feature"
+    );
+    let rows = row_pins.iter().map(|pin| format_ident!("{pin}"));
+    let cols = col_pins.iter().map(|pin| format_ident!("{pin}"));
+    quote! {
+        let (mut row_pins, mut col_pins) = (
+            [#(::rmk::matrix::watched::nrf_ppi::PpiInputPin::new(p.#rows, Irqs)),*],
+            [#(::rmk::matrix::watched::nrf_ppi::PpiOutputPin::new(p.#cols)),*],
+        );
+    }
+}
+
+/// Construct a PPI matrix from `row_pins` and `col_pins`. It debounces in hardware, so it takes no debouncer.
+pub(crate) fn expand_ppi_matrix_new(
+    rows: proc_macro2::TokenStream,
+    cols: proc_macro2::TokenStream,
+    row_offset: usize,
+    col_offset: usize,
+) -> proc_macro2::TokenStream {
+    quote! {
+        let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
+            ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
+                row_pins,
+                col_pins,
+                ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
+                    rtc: p.RTC2,
+                    egu: p.EGU1,
+                    timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
+                    pulse_channels: (p.GPIOTE_CH0, p.GPIOTE_CH1, p.GPIOTE_CH2, p.GPIOTE_CH3),
+                    ppi_groups: (p.PPI_GROUP0, p.PPI_GROUP1, p.PPI_GROUP2, p.PPI_GROUP3),
+                    sense_channels: (p.GPIOTE_CH4, p.GPIOTE_CH5, p.GPIOTE_CH6, p.GPIOTE_CH7),
+                    ppi_channels: (
+                        p.PPI_CH0, p.PPI_CH1, p.PPI_CH2, p.PPI_CH3, p.PPI_CH4, p.PPI_CH5, p.PPI_CH6, p.PPI_CH7, p.PPI_CH8,
+                        p.PPI_CH9, p.PPI_CH10, p.PPI_CH11, p.PPI_CH12, p.PPI_CH13, p.PPI_CH14, p.PPI_CH15, p.PPI_CH16,
+                    ),
+                },
+                Irqs,
+            ),
+        );
     }
 }

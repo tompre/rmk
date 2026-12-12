@@ -1,5 +1,6 @@
 use crate::{
-    InputDeviceConfig, KeyboardTomlConfig, LayoutTomlConfig, MatrixConfig, MatrixType, SplitConfig, SplitConnection,
+    DebouncerType, InputDeviceConfig, KeyboardTomlConfig, LayoutTomlConfig, MatrixConfig, MatrixType, SplitConfig,
+    SplitConnection,
 };
 
 #[derive(Clone, Debug)]
@@ -108,7 +109,19 @@ impl KeyboardTomlConfig {
 /// scan direction (In/Out pins), never the pin-list lengths, so there is no swap here.
 fn validate_matrix_dims(matrix: &MatrixConfig, rows: usize, cols: usize, ctx: &str) -> Result<(), String> {
     match matrix.matrix_type {
-        MatrixType::Normal => {
+        MatrixType::Normal | MatrixType::Ppi => {
+            if matches!(matrix.matrix_type, MatrixType::Ppi) {
+                if matrix.row2col {
+                    return Err(format!(
+                        "keyboard.toml: {ctx} sets matrix_type = \"ppi\", which supports only col2row matrices"
+                    ));
+                }
+                if matrix.debouncer != DebouncerType::Default {
+                    return Err(format!(
+                        "keyboard.toml: {ctx} sets matrix_type = \"ppi\", which debounces in hardware like the default debouncer, so it takes no debouncer"
+                    ));
+                }
+            }
             let row_pins = matrix.row_pins.as_ref().map_or(0, |v| v.len());
             let col_pins = matrix.col_pins.as_ref().map_or(0, |v| v.len());
             if row_pins != rows {
@@ -244,7 +257,7 @@ impl KeyboardTomlConfig {
             },
             (Some(m), None) => {
                 match m.matrix_type {
-                    MatrixType::Normal => {
+                    MatrixType::Normal | MatrixType::Ppi => {
                         if m.row_pins.is_none() || m.col_pins.is_none() {
                             return Err("`row_pins` and `col_pins` is required for normal matrix".to_string());
                         }
@@ -271,7 +284,8 @@ impl KeyboardTomlConfig {
 mod tests {
     use super::{validate_matrix_dims, validate_split_config};
     use crate::{
-        LayoutTomlConfig, MatrixConfig, MatrixType, SerialConfig, SplitBoardConfig, SplitConfig, SplitConnection,
+        DebouncerType, LayoutTomlConfig, MatrixConfig, MatrixType, SerialConfig, SplitBoardConfig, SplitConfig,
+        SplitConnection,
     };
 
     fn normal(rows: &[&str], cols: &[&str]) -> MatrixConfig {
@@ -315,6 +329,25 @@ mod tests {
         assert!(validate_matrix_dims(&m, 2, 2, "[matrix]").is_ok());
         assert!(validate_matrix_dims(&m, 3, 2, "[matrix]").is_err());
         assert!(validate_matrix_dims(&m, 2, 3, "[matrix]").is_err());
+    }
+
+    #[test]
+    fn ppi_matrix_takes_only_col2row_and_the_default_debouncer() {
+        let ppi = MatrixConfig {
+            matrix_type: MatrixType::Ppi,
+            ..normal(&["r0"], &["c0"])
+        };
+        assert!(validate_matrix_dims(&ppi, 1, 1, "[matrix]").is_ok());
+        let row2col = MatrixConfig {
+            row2col: true,
+            ..ppi.clone()
+        };
+        assert!(validate_matrix_dims(&row2col, 1, 1, "[matrix]").is_err());
+        let fast = MatrixConfig {
+            debouncer: DebouncerType::Fast,
+            ..ppi
+        };
+        assert!(validate_matrix_dims(&fast, 1, 1, "[matrix]").is_err());
     }
 
     #[test]
