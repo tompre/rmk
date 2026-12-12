@@ -1,0 +1,106 @@
+# nRF52840 PPI matrix — proof-of-concept design
+
+Implementation: `rmk/src/matrix/nrf_ppi.rs`. `rmk-macro` builds it for every nRF col2row `async_matrix` keyboard.
+
+## Goal
+
+While keys are held, the current matrix wakes the CPU every 1 ms to scan. Each wake starts HFCLK and draws 1–2 mA on average. A prototype PPI scan (RTC2-based, USB unplugged) measured about 60 µA.
+
+With this matrix the CPU stays asleep while keys are held. It wakes only to find new keys and to report debounced transitions.
+
+Scope: nRF52840, col2row with diodes, `async_matrix`, BLE through nrf-sdc. Other chips and `row2col` aren't supported.
+
+## Debounce semantics
+
+RMK's `DefaultDebouncer` reports a change once the new level has lasted `debounce_time` ms. A single sample at the old level resets it. The hardware runs the same rule with one sample per ~1 ms cycle:
+
+- A key is **present** in a cycle if its input pin rises while its output pin is pulsed.
+- A key is **absent** in a cycle if there is no rising edge.
+
+## Reserved hardware
+
+| Resource | Use |
+|---|---|
+| RTC2 | Scan clock (32.768 kHz, LFCLK only) |
+| TIMER1–4 | One `LowPowerCounter` per watched key, so at most 4 watched keys. Free TIMERs are shut down with SHUTDOWN: a started TIMER draws current even when nothing counts, and STOP alone doesn't end that (anomaly 78). |
+| EGU1 | Event for the group chain, and the "unknown key" wake |
+| GPIOTE CH0–7 | Watched output pins (task mode), then watched input pins (event mode) |
+| PPI CH0–16, groups 0–3 | Wiring. MPSL and SDC own CH17–31. |
+| TIMER1–4 and EGU1_SWI1 IRQs | CPU wake |
+
+## Scan cycle (hardware only)
+
+With `C` watched output pins, each one gets a window of `32 / C` RTC2 ticks.
+
+- **Window end.** `RTC2.CC1 = 32/C − 1` triggers `EGU1.TRIGGER0` and `RTC2.CLEAR`. A CLEAR triggered through PPI lands one tick late, so the window lasts `32/C` ticks.
+- **Window start.** On `EGU1.TRIGGERED0`, the active group sets the next output pin HIGH, enables the next group and disables itself. The chain runs on an EGU event, as it did in prototype 2b, rather than directly on the RTC compare.
+- **Pulse end.** On `RTC2.CC0 = 1` (about 2 ticks into the window), the active group pulls its output pin LOW and fires `COUNT` on each counter for a key on that output pin.
+- **Sense edge in window `k`.** The group has one channel per watched input pin `r`:
+  - If a watched key sits at (k, r) and read pressed at the last scan, the channel clears that key's counter.
+  - Otherwise it triggers `EGU1.TRIGGER1` to wake the CPU. Either an unwatched key was pressed, or a releasing key bounced. Without this channel, a third key inside the rectangle of two held keys would never be seen.
+- **Unwatched output pins** stay HIGH. A new press on an unwatched input pin fires a GPIO PORT event, and LATCH catches even the short pulses. A new press on a watched input pin keeps that pin HIGH. The keys on that pin then stop seeing edges and wake on first absence.
+
+**Hardware assumption H1.** Channels in a group don't fire for the event that enables the group. Prototype 2b observed this. If it fails, the chain cascades through every group within one tick.
+
+### Counter values
+
+At pulse end, `COUNT` runs after any edge in the same window has already done `CLEAR`. So the counter is:
+- 1 after a present cycle.
+- `n + 1` after `n` consecutive absent cycles.
+
+Software resets a counter to 1 with CLEAR followed by COUNT.
+
+- `CC[1] = 2`: **first absence**.
+- `CC[0] = N + 1`, with `N = debounce_time`: **release confirmed**.
+
+### PPI budget
+
+The channel count is 1 + Σ⌈(keys on drive + 1)/2⌉ + chain (1 if C = 1, else 2C) + C × (watched input pins).
+
+| Layout | Channels |
+|---|---|
+| 1 drive × 4 keys | 9 |
+| 2 keys, diagonal | 11 |
+| 2 × 2 full | 13 |
+| 4 drives on 1 input pin | 17 |
+| 3 keys, all distinct | 19, so software fallback |
+
+## Watching keys
+
+A key is watched while it reads pressed or is reported pressed.
+- **Pending:** not yet reported. Its press deadline is `debounce_time` after first seen.
+- **Held:** reported pressed.
+
+On every wake the CPU does this:
+1. Stop the hardware and give the pins back to GPIO. Counters keep their values.
+2. Scan raw levels in software, with a 1 µs settle time before each output pin.
+3. Act on each watched key:
+
+| State | Condition | Action |
+|---|---|---|
+| Held | `CC[0]` event | Report release, stop watching |
+| Held | Reads pressed | Reset counter (a present sample) |
+| Pending | Reads released | Stop watching. A new press restarts debounce |
+| Pending | Reads pressed | Reset counter. On a `CC[1]` event, restart the deadline unless a key on an unwatched (HIGH) output pin explains the missing edge |
+| Pending | Reads pressed, deadline passed | Report press, switch to held |
+
+4. Start watching any newly down keys.
+5. If more than 4 keys are down, or the wiring needs more than 17 channels, poll every 1 ms with software streak counters instead.
+6. Otherwise rewire and sleep until one of these happens:
+   - a counter IRQ: `CC[1]` while the key reads pressed, `CC[0]` while held;
+   - the EGU unknown-key wake;
+   - PORT on an unwatched input pin;
+   - the earliest press deadline.
+
+`read_event` returns one transition at a time. Unreported hardware events stay latched and get picked up on the next call.
+
+A typical keystroke costs four wakes: PORT, press deadline, release start (first absence), and release confirm.
+
+## Known limits
+
+- **H1 is still unmeasured for this chain.** Scope the output pins with 2 and 3 watched drives.
+- **Three distinct keys use polling.** Three keys on distinct drive and input pins exceed the PPI budget, so the matrix falls back to software polling.
+- **Late detection while a key is releasing.** A new key that masks a releasing held key is found at its first edge if that edge lands in the held key's window. Otherwise it is found at the confirmed release, up to `debounce_time` late.
+- **RTC task latency.** RTC2 STOP, CLEAR and START take effect up to ~46 µs late. The matrix waits until 62 µs after STOP before it restarts.
+- **Early sample after each wake.** Each rewire starts with an immediate pulse on the first output pin. A key releasing on that pin gets one extra sample per wake, which shortens its release debounce by up to one cycle per wake.
+- **Minimum debounce time.** `debounce_time` must be at least 2 ms.

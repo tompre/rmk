@@ -1,6 +1,6 @@
 //! Initialize matrix initialization boilerplate of RMK
 //!
-use quote::quote;
+use quote::{format_ident, quote};
 use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, UniBodyConfig,
@@ -197,6 +197,22 @@ pub(crate) fn expand_matrix_input_output_pins(
     let input_pin_len = input_pins.len();
     let output_pin_len = output_pins.len();
 
+    // The nRF PPI matrix needs pin numbers for GPIOTE, which its pin wrappers record.
+    if chip.series == ChipSeries::Nrf52 {
+        assert!(
+            !row2col && async_matrix,
+            "The nRF PPI matrix supports only col2row matrices with the `async_matrix` feature"
+        );
+        let inputs = input_pins.iter().map(|pin| format_ident!("{pin}"));
+        let outputs = output_pins.iter().map(|pin| format_ident!("{pin}"));
+        return quote! {
+            let (mut row_pins, mut col_pins) = (
+                [#(::rmk::matrix::watched::nrf_ppi::PpiInputPin::new(p.#inputs, Irqs)),*],
+                [#(::rmk::matrix::watched::nrf_ppi::PpiOutputPin::new(p.#outputs)),*],
+            );
+        };
+    }
+
     // Get pin types
     let input_pin_type = get_input_pin_type(chip, async_matrix);
     let output_pin_type = get_output_pin_type(chip);
@@ -221,5 +237,47 @@ pub(crate) fn expand_matrix_input_output_pins(
             #pin_initialization
             (input_pins, output_pins)
         };
+    }
+}
+
+/// Construct the scanner for a `Normal` matrix whose pins are named `row_pins` and `col_pins`.
+///
+/// On nRF the PPI matrix debounces in hardware, so it takes no debouncer.
+pub(crate) fn expand_matrix_new(
+    chip: &ChipModel,
+    debouncer_type: &proc_macro2::TokenStream,
+    rows: proc_macro2::TokenStream,
+    cols: proc_macro2::TokenStream,
+    col2row: bool,
+    row_offset: usize,
+    col_offset: usize,
+) -> proc_macro2::TokenStream {
+    if chip.series == ChipSeries::Nrf52 {
+        quote! {
+            let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
+                ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
+                    row_pins,
+                    col_pins,
+                    ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
+                        rtc: p.RTC2,
+                        egu: p.EGU1,
+                        timers: ::rmk::frunk::hlist![p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4],
+                        pulse_channels: ::rmk::frunk::hlist![p.GPIOTE_CH0, p.GPIOTE_CH1, p.GPIOTE_CH2, p.GPIOTE_CH3],
+                        ppi_groups: ::rmk::frunk::hlist![p.PPI_GROUP0, p.PPI_GROUP1, p.PPI_GROUP2, p.PPI_GROUP3],
+                        sense_channels: ::rmk::frunk::hlist![p.GPIOTE_CH4, p.GPIOTE_CH5, p.GPIOTE_CH6, p.GPIOTE_CH7],
+                        ppi_channels: ::rmk::frunk::hlist![
+                            p.PPI_CH0, p.PPI_CH1, p.PPI_CH2, p.PPI_CH3, p.PPI_CH4, p.PPI_CH5, p.PPI_CH6, p.PPI_CH7, p.PPI_CH8,
+                            p.PPI_CH9, p.PPI_CH10, p.PPI_CH11, p.PPI_CH12, p.PPI_CH13, p.PPI_CH14, p.PPI_CH15, p.PPI_CH16,
+                        ],
+                    },
+                    Irqs,
+                ),
+            );
+        }
+    } else {
+        quote! {
+            let debouncer = #debouncer_type::new();
+            let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #rows, #cols, #col2row, #row_offset, #col_offset>::new(row_pins, col_pins, debouncer);
+        }
     }
 }

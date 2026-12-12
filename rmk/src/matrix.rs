@@ -15,6 +15,8 @@ pub use crate::keymap::MatrixState;
 pub mod bidirectional_matrix;
 pub mod direct_pin;
 pub mod hc595_matrix;
+#[cfg(feature = "async_matrix")]
+pub mod watched;
 
 /// Power-test build: the scan interval, switchable at runtime, and the complete scans so far.
 pub static SCAN_INTERVAL_US: core::sync::atomic::AtomicU32 =

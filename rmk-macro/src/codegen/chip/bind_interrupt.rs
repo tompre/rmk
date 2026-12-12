@@ -540,6 +540,18 @@ pub(crate) fn expand_gpio_interrupts(
         };
         interrupts.entry(interrupt).or_default().push(handler);
     }
+    // The PPI matrix wakes the CPU through its per-key counters and EGU1.
+    if chip.series == ChipSeries::Nrf52
+        && async_matrix
+        && matches!(matrix.matrix_type, MatrixType::Normal)
+    {
+        for irq in ["TIMER1", "TIMER2", "TIMER3", "TIMER4", "EGU1_SWI1"] {
+            interrupts
+                .entry(format_ident!("{irq}"))
+                .or_default()
+                .push(quote! { ::rmk::matrix::watched::nrf_ppi::PpiInterruptHandler });
+        }
+    }
     interrupts
         .into_iter()
         .map(|(interrupt, handlers)| {
