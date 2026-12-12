@@ -140,13 +140,82 @@ Per scan while a key is held, runs B2 and C:
 
 - Per held-key scan, the CPU does about 373 µs with the upstream `join` (A2), about 87 µs with own tasks (B2).
 
+## Interrupts and the wake path
+
+Where the CPU time outside the executor goes, with the configuration of run C (matrix, BLE and USB in their own
+tasks, 1 ms interval). The held key is on the central half, and every window below is held and in sleep mode
+throughout unless it says otherwise.
+
+### Method
+
+- **Interrupts:** on the first poll, tom-split copies the vector table to RAM and points every interrupt at a wrapper
+  that calls the original handler between two `CYCCNT` reads. A handler's time includes any higher-priority interrupt
+  that preempts it. The wrapper adds about 20–30 cycles before each handler; BLE kept working.
+- **Gap:** the executor polls after every wake from `wfe`, so the cycles from the end of the idle hook to the next
+  poll start are the interrupts that woke the CPU plus the sleep and wake path. Gaps are split by whether the wake
+  polled a task, and gaps before task wakes are split again: end of idle hook to the first instruction of the first
+  interrupt wrapper, and end of the last handler to poll start.
+- **Constant latency:** `POWER.TASKS_CONSTLAT` at startup. There is no register to read back that it took effect.
+- **Instruction cache:** `NVMC.ICACHECNF.CACHEEN` alternated per one-minute window in the same run (F), so both states
+  are measured under the same conditions.
+- Measurement overhead (trace hooks, wrappers) is about 15 µs per scan and is included in CPU busy.
+
+### Results
+
+Interrupts per minute, average cycles per call (64 cycles = 1 µs):
+
+| Interrupt | D0: awake, typing, both BLE links active | D: key held, sleep mode |
+|---|---|---|
+| RADIO | 16,609 × 3,090 | 851 × 3,879 |
+| RTC0 (MPSL) | 16,545 × 3,698 | 858 × 3,473 |
+| RTC1 (time driver) | 3,410 × 910 | 57,874 × 912 |
+| USBD | 408 × 1,749 | 95 × 1,753 |
+| TIMER0 | never | never |
+
+Per held-key scan, about 57,800 scans per minute:
+
+| | D: low-power | E: constant latency | F: icache off | F: icache on |
+|---|---|---|---|---|
+| CPU busy | 99.5 µs | 98.5 µs | 100.7 µs | 89.8 µs |
+| matrix task poll | 2,850 cycles | 2,848 | 2,896 | 2,518 |
+| RTC1 interrupt | 912 | 916 | 932 | 851 |
+| gap before the matrix wake | 1,989 | 1,937 | 1,979 | 1,876 |
+| of which idle to first interrupt instruction | – | – | 895 | 894 |
+| of which last handler to poll start | – | – | 122 | 99 |
+| gap before an empty wake | 163 | 159 | 161 | 160 |
+
+### Facts
+
+- RADIO and RTC0 fire in pairs, one pair per BLE connection event: about 276 events/s awake with both links active
+  (D0), about 14/s in sleep mode (D). One connection event costs about 106 µs of interrupt time (48 + 58 µs), so the
+  link layer alone was 2.9% CPU in D0. The idle baseline follows the connection events of both links.
+- RTC1 fires once per scan and costs 912 cycles (14 µs) each time, with almost no spread (D, E).
+- Each scan has one more executor wake that polls no task, costing about 160 cycles: the time driver wakes the task
+  with `SEV`, so the next `wfe` returns at once.
+- About 895 cycles (14 µs) pass between the end of the idle hook and the first instruction of the waking interrupt
+  (F). Only a few dozen cycles of code run there. Without real sleep the minimum is 171 cycles, so about 720 cycles
+  (11 µs) come with each real sleep. Neither constant latency (E, about 55 cycles less per wake) nor the instruction
+  cache (F, no change) removes it.
+- The instruction cache cut CPU per held-key scan by 11%: the matrix poll by 13%, RTC1 by 9%, the executor by about
+  13% (F).
+
+### Derived, not measured directly
+
+- Without measurement overhead, a held-key scan at 1 ms costs about 80 µs with the cache off: the matrix scan
+  (~45 µs), RTC1 (~14 µs), sleep and wake (~14 µs) and the executor (~7 µs). About 28 µs of that is fixed per CPU wake
+  and doesn't depend on code or cache, which favours a matrix that doesn't wake the CPU for each scan.
+- The ~11 µs per sleep is most likely the chip's sleep entry and wake-up sequence with the CPU clock running; which
+  part, and whether it draws active current, is unknown.
+
 ## Not measured yet
 
 - Without the BLE stack (a USB-only keyboard). The BLE host stack, split and MPSL tasks may be what makes each poll of
   the `join` expensive; a USB-only keyboard may poll far less.
-- Where the ~35 µs per scan outside the executor goes. Candidates: the RTC1 time driver interrupt, and the extra
-  executor wakes per scan that poll no task. It isn't wake-up latency from sleep, which `CYCCNT` doesn't count.
-- Why a 1 ms scan cycle takes 1.18 ms.
+- What the ~11 µs per real sleep is, and whether it draws active current.
+- Why RTC1's handler takes 900 cycles to wake one task.
+- Why a 1 ms scan cycle took 1.18 ms in run C, but about 1.04 ms (962 scans/s) in a later run of the same build.
+- The connection parameters of the PC link: RMK logs only the split link's, so per-link connection events can't be
+  separated yet.
 - The peripheral half.
 - Current draw: the CPU share above should show up as current, but no current was measured. Same for the instruction
   cache, which may have drawbacks that only a current measurement shows.
@@ -177,4 +246,8 @@ tom-split branch `poll-profile`:
 | RMK `bdb1d1f8b`, `2038a1d18` | `poll_profile` feature: per-future wrappers, paced logging | all |
 | tom-split `f3c0c87`, `e8a5417`, `0d8543c` | enable `poll_profile`, executor trace hooks, paced logging | all |
 | RMK `97f5e311f` | matrix, BLE and USB transports in their own tasks | B, C |
-| tom-split `16a772c` | `matrix_scan_interval_us = 1000` | C |
+| tom-split `16a772c` | `matrix_scan_interval_us = 1000` | C–F |
+| tom-split `f8112b5` | gaps from executor idle to the next poll start | D–F |
+| tom-split `f982d01` | every interrupt timed through a RAM vector table | D–F |
+| tom-split `dbe0808` | constant latency mode | E |
+| tom-split `7eae115`, `9588fc2` | gap split around its interrupts, icache alternated per window, constant latency off | F |
