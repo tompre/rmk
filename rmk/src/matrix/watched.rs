@@ -162,6 +162,8 @@ impl<
 {
     async fn run(&mut self) -> ! {
         loop {
+            // Power-test build: count the matrix wakes in the counter the test reads.
+            crate::matrix::SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             // Debounce every key on its new reading and report the keys that changed.
             let active = self.driver.scan();
             for col in 0..COL {
