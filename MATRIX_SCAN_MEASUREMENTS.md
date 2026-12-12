@@ -1,7 +1,8 @@
 # Matrix scan-rate measurements
 
 Measurements of how fast RMK's plain `Matrix` scans, and where the CPU time goes, on a real keyboard. Taken in
-December 2026 on branch `t3/matrix-scan-rate` (RMK) with tom-split branch `matrix-scan-rate`.
+December 2026 on branch `t3/matrix-scan-rate` (RMK) with tom-split branch `matrix-scan-rate`, and, for the
+[per-future profile](#per-future-profile), on branch `t3/poll-profile` with tom-split branch `poll-profile`.
 
 ## Setup
 
@@ -56,15 +57,100 @@ consecutive windows.
 - With a 1 ms scan interval, while the matrix scans continuously (without `async_matrix` always, with it while a key
   is held or debouncing), that is about 26–28% CPU (1 kHz × 260–284 µs), plus the scan and the timer.
 
+## Per-future profile
+
+How much each runner in the main task's `join` costs per wake, with the stock configuration: `async_matrix`, a held
+key, and the matrix, BLE and USB transports in the `join` or in their own tasks.
+
+### Setup
+
+- Same keyboard and RMK base (`01707a179`), with `async_matrix`, `matrix_scan_interval_us` at the default 100 µs unless
+  the run says otherwise, and the instruction cache off.
+- USB plugged in for the log, BLE link to the peripheral up. The held key is F (`row 1, col 3`) on the central half;
+  a held key on the peripheral half costs the central nothing measurable.
+
+### Method
+
+- **Per future:** RMK feature `poll_profile`. `run_all!` and the entry codegen wrap each runner in a future that adds
+  up its polls and `CYCCNT` cycles per poll. The root wrapper logs once a minute.
+- **Per task and per executor wake:** embassy-executor's `trace` hooks in tom-split (`src/exec_trace.rs`). Each task's
+  polls with min, average and max cycles; and each executor wake from poll start to idle.
+- **CPU busy:** `CYCCNT` over the window. It stops while the CPU sleeps, so it is busy time, interrupts included.
+  Wake-up latency from sleep isn't in it, since the CPU clock doesn't run during it.
+- **Outside the executor:** CPU busy minus all executor wakes. That is interrupts plus the executor's own sleep and
+  wake path. The idle baseline for it is about 1.15 s per minute (radio, MPSL, USB).
+- The minimum of a poll is the closest to its own cost: interrupts that land in a poll only add to it.
+
+### Results
+
+| Run | Configuration | Key | Matrix scans/s | CPU busy | Main-task wake |
+|---|---|---|---|---|---|
+| A1 | all runners in the main `join` (upstream) | none, sleep mode | – | 0.5% | 269/min; min 308 µs, avg 321 µs |
+| A2 | all runners in the main `join` (upstream) | held ~47 of 60 s | ~2,600 | 79.6% (~97% while held) | 125,960/min; min 308 µs, avg 366 µs |
+| B1 | matrix, BLE, USB in own tasks | none | – | – | min 117 µs, avg 128 µs |
+| B2 | matrix, BLE, USB in own tasks | held ~55 of 60 s | ~6,000 (355,464/min) | 51.6% (~56% while held) | 248/min; min 117 µs, avg 139 µs |
+| C | as B, `matrix_scan_interval_us = 1000` | held 60 of 60 s | 849 (50,957/min) | 9.5% | 239/min; avg 136 µs |
+
+Main-task wake while a key is held, run A2, average cycles per poll (64 cycles = 1 µs):
+
+| Runner | cycles | share |
+|---|---|---|
+| ble_transport | 9,109 | 39% |
+| usb_transport | 2,860 | 12% |
+| matrix | 2,648 | 11% |
+| power_tracker (tom-split) | 2,321 | 10% |
+| wpm_processor | 1,154 | 5% |
+| super_cap (tom-split) | 1,073 | 5% |
+| keyboard | 804 | 3% |
+| battery_processor | 654 | 3% |
+| watchdog_runner | 469 | 2% |
+| storage | 176 | 1% |
+| `join` and profiling overhead | ~2,170 | 9% |
+| main task | 23,436 | 100% |
+
+Own tasks, runs B and C: the matrix task's wake is 2,894–2,896 cycles on average (45 µs), min 1,358. The BLE task
+wakes 4–74 times a minute at 13,400–18,000 cycles each; the USB task 90–570 times at about 5,000.
+
+Per scan while a key is held, runs B2 and C:
+
+| | B2 (100 µs) | C (1 ms) |
+|---|---|---|
+| matrix poll | 45 µs | 45 µs |
+| executor, apart from the matrix poll | ~5 µs | ~7 µs |
+| outside the executor, above the idle baseline | ~33 µs | ~37 µs |
+| executor wakes per scan | 2.0 | 2.7 |
+| scan period | ~167 µs | 1.18 ms |
+
+### Facts
+
+- One main-task wake costs at least 308 µs with all runners in the `join` (A1, A2), whether a key is held or not.
+  Every runner costs something on every poll, even with nothing to do; `ble_transport`, itself a nested `join`,
+  costs most.
+- With `async_matrix` and the default 100 µs interval, a held key keeps the CPU about 97% busy and the matrix gets
+  about 2,600 scans/s (A2). The matrix poll itself is 11% of each wake.
+- With the matrix, BLE and USB in their own tasks, a main-task wake costs at least 117 µs, and main-task wakes no
+  longer follow the matrix (B2: 248/min while held, as when idle). A held key then costs about 56% CPU at about 6,000
+  scans/s (B2), and 9.5% at a 1 ms interval with 849 scans/s (C).
+- About 35 µs per scan is spent outside the executor, at both intervals (B2, C).
+- With the 1 ms interval a scan cycle takes 1.18 ms, not the ~1.05 ms that 33 RTC ticks plus the scan explain.
+- The keyboard's sleep timeout ran out while a key was held (B2: "Entering sleep mode" 30 s after the press), so the
+  matrix kept scanning in sleep mode.
+
+### Derived, not measured directly
+
+- Per held-key scan, the CPU does about 373 µs with the upstream `join` (A2), about 87 µs with own tasks (B2).
+
 ## Not measured yet
 
 - Without the BLE stack (a USB-only keyboard). The BLE host stack, split and MPSL tasks may be what makes each poll of
   the `join` expensive; a USB-only keyboard may poll far less.
-- Which runners make up the ~260 µs.
+- Where the ~35 µs per scan outside the executor goes. Candidates: the RTC1 time driver interrupt, and the extra
+  executor wakes per scan that poll no task. It isn't wake-up latency from sleep, which `CYCCNT` doesn't count.
+- Why a 1 ms scan cycle takes 1.18 ms.
 - The peripheral half.
 - Current draw: the CPU share above should show up as current, but no current was measured. Same for the instruction
   cache, which may have drawbacks that only a current measurement shows.
-- A nonzero `matrix_scan_interval_us`, and `async_matrix`.
+- USB unplugged: every run so far had USB plugged in for the log.
 
 ## Reproducing
 
@@ -82,3 +168,13 @@ Branch `t3/matrix-scan-rate`, test commits on top of `01707a179`:
 
 Build and flash from the tom-split worktree on branch `matrix-scan-rate`, which builds against this RMK worktree
 (`scripts/rmk-dev on`): `./flash.sh -c -a`.
+
+Per-future profile: RMK branch `t3/poll-profile` (worktree `~/.t3/worktrees/rmk/poll-profile`) on top of `01707a179`,
+tom-split branch `poll-profile`:
+
+| Commit | Change | Runs |
+|---|---|---|
+| RMK `bdb1d1f8b`, `2038a1d18` | `poll_profile` feature: per-future wrappers, paced logging | all |
+| tom-split `f3c0c87`, `e8a5417`, `0d8543c` | enable `poll_profile`, executor trace hooks, paced logging | all |
+| RMK `97f5e311f` | matrix, BLE and USB transports in their own tasks | B, C |
+| tom-split `16a772c` | `matrix_scan_interval_us = 1000` | C |
