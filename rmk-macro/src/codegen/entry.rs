@@ -371,32 +371,7 @@ fn transport_setup(
 
 pub(crate) fn expand_tasks(tasks: Vec<TokenStream2>) -> TokenStream2 {
     let mut current_joined = quote! {};
-    let tasks = tasks.into_iter().map(|task| {
-        let name: String = task.to_string().split_whitespace().collect();
-        // Label a task by the runnable it drives, since registered processors wrap theirs in
-        // a cfg block that would make every label start alike.
-        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-        let mut name = if let Some(list) = name.strip_prefix("::rmk::run_all!") {
-            format!("run_all{}", list.trim_end_matches(','))
-        } else if let Some((_, after)) = name.rsplit_once("&mut") {
-            after
-                .split(|c| !is_ident(c))
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        } else if let Some((before, _)) = name.split_once(".run(") {
-            before
-                .rsplit(|c| !is_ident(c))
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        } else {
-            name
-        };
-        name.truncate(48);
-        quote! { ::rmk::profile!(#name, #task) }
-    });
-    tasks.enumerate().for_each(|(id, task)| {
+    tasks.iter().enumerate().for_each(|(id, task)| {
         if id == 0 {
             current_joined = quote! {#task};
         } else {
