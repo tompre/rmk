@@ -673,6 +673,9 @@ pub struct MatrixConfig {
     pub row2col: bool,
     pub debouncer: DebouncerType,
     pub bootmagic: Option<(u8, u8)>,
+    /// Debounce held keys in hardware with PPI, so the CPU sleeps while they are held. nRF52840 col2row matrices
+    /// with the `async_matrix` feature only.
+    pub ppi: bool,
 }
 
 impl Default for MatrixConfig {
@@ -686,6 +689,7 @@ impl Default for MatrixConfig {
             row2col: false,
             debouncer: DebouncerType::default(),
             bootmagic: None,
+            ppi: false,
         }
     }
 }

@@ -30,6 +30,7 @@ use crate::codegen::input_device::pmw3610::expand_pmw3610_device;
 use crate::codegen::keyboard_config::{expand_device_config, read_keyboard_toml_config};
 use crate::codegen::matrix::{
     expand_bootmagic_check, expand_matrix_direct_pins, expand_matrix_input_output_pins,
+    expand_matrix_new,
 };
 use crate::codegen::orchestrator::get_debouncer_type;
 use crate::codegen::registered_processor::expand_registered_processor_init;
@@ -417,15 +418,24 @@ fn expand_split_peripheral(
                     .expect("split.peripheral.matrix.col_pins is required"),
                 peripheral_config.matrix.row2col,
                 async_matrix,
+                peripheral_config.matrix.ppi,
             ));
             let col2row = !peripheral_config.matrix.row2col;
             let num_row = peripheral_config.rows;
             let num_col = peripheral_config.cols;
+            let matrix_new = expand_matrix_new(
+                peripheral_config.matrix.ppi,
+                &debouncer_type,
+                quote!(#num_row),
+                quote!(#num_col),
+                col2row,
+                0,
+                0,
+            );
 
             matrix_config.extend(quote! {
                 #bootmagic
-                let debouncer = #debouncer_type::new();
-                let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #num_row, #num_col, #col2row>::new(row_pins, col_pins, debouncer);
+                #matrix_new
             });
         }
         MatrixType::DirectPin => {

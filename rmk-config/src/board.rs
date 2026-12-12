@@ -123,6 +123,11 @@ fn validate_matrix_dims(matrix: &MatrixConfig, rows: usize, cols: usize, ctx: &s
             }
         }
         MatrixType::DirectPin => {
+            if matrix.ppi {
+                return Err(format!(
+                    "keyboard.toml: {ctx} sets ppi, which needs matrix_type = \"normal\""
+                ));
+            }
             let direct = matrix.direct_pins.as_ref();
             let n_rows = direct.map_or(0, |v| v.len());
             if n_rows != rows {
@@ -315,6 +320,17 @@ mod tests {
         assert!(validate_matrix_dims(&m, 2, 2, "[matrix]").is_ok());
         assert!(validate_matrix_dims(&m, 3, 2, "[matrix]").is_err());
         assert!(validate_matrix_dims(&m, 2, 3, "[matrix]").is_err());
+    }
+
+    #[test]
+    fn direct_pin_rejects_ppi() {
+        let m = MatrixConfig {
+            matrix_type: MatrixType::DirectPin,
+            direct_pins: Some(vec![vec!["a".into()]]),
+            ppi: true,
+            ..Default::default()
+        };
+        assert!(validate_matrix_dims(&m, 1, 1, "[matrix]").is_err());
     }
 
     #[test]
