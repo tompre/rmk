@@ -63,7 +63,7 @@ pub(crate) fn current_usb_state() -> UsbState {
 }
 
 /// Current unibody/central sleep state for host polling and split synchronization.
-pub(crate) fn current_sleep_state() -> bool {
+pub fn current_sleep_state() -> bool {
     SLEEPING_STATE.load(Ordering::Acquire)
 }
 
@@ -276,6 +276,12 @@ pub(crate) fn set_peripheral_battery(id: usize, battery: BatteryStatus) {
 #[cfg(feature = "split")]
 pub(crate) fn current_peripheral_battery_status(id: usize) -> Option<BatteryStatus> {
     PERIPHERAL_SLOTS.lock(|slots| slots.get().get(id).map(|slot| slot.battery))
+}
+
+/// Power-test build: whether peripheral `id` is connected.
+#[cfg(feature = "split")]
+pub fn peripheral_connected(id: usize) -> bool {
+    PERIPHERAL_SLOTS.lock(|slots| slots.get().get(id).is_some_and(|slot| slot.connected))
 }
 
 /// Latest snapshot for peripheral `id`, or `None` when `id` is out of range.
