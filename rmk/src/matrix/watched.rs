@@ -12,6 +12,14 @@ use crate::event::{KeyboardEvent, publish_event_async};
 #[cfg(feature = "nrf52840")]
 pub mod nrf_ppi;
 
+/// Multi-key test build: matrix loop passes, so CPU wakes for the matrix, and passes that polled because the
+/// hardware couldn't watch the keys.
+pub static SCANS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static POLLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Multi-key test build: CPU cycles in the matrix loop's scan and key update, and in watch attempts that failed.
+pub static SCAN_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static FAILED_WATCH_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
 /// much latency.
 const DEBOUNCE_MS: u8 = {
@@ -168,26 +176,39 @@ impl<
 {
     async fn run(&mut self) -> ! {
         loop {
+            SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "nrf52840")]
+            let t0 = cortex_m::peripheral::DWT::cycle_count();
             // Debounce every key on its new reading and report the keys that changed.
             let active = self.driver.scan();
             for col in 0..COL {
                 for row in 0..ROW {
                     if let Some(pressed) = WatchedKey::update(&mut self.keys.0[col][row], active[col][row]) {
                         let (row, col) = (row + ROW_OFFSET, col + COL_OFFSET);
+                        info!("key ({}, {}) pressed {}, scans {}", row, col, pressed, SCANS.load(core::sync::atomic::Ordering::Relaxed));
                         publish_event_async(KeyboardEvent::key(row as u8, col as u8, pressed)).await;
                     }
                 }
             }
             let needing_watch = self.keys.0.map(|col| col.map(|key| key.is_some()));
+            #[cfg(feature = "nrf52840")]
+            let t1 = cortex_m::peripheral::DWT::cycle_count();
+            #[cfg(feature = "nrf52840")]
+            SCAN_CYCLES.fetch_add(t1.wrapping_sub(t0), core::sync::atomic::Ordering::Relaxed);
             if self.unwatchable != Some(needing_watch) {
                 match self.driver.watch(&mut self.keys).await {
                     Ok(()) => {
                         self.unwatchable = None;
                         continue;
                     }
-                    Err(WatcherFull) => self.unwatchable = Some(needing_watch),
+                    Err(WatcherFull) => {
+                        #[cfg(feature = "nrf52840")]
+                        FAILED_WATCH_CYCLES.fetch_add(cortex_m::peripheral::DWT::cycle_count().wrapping_sub(t1), core::sync::atomic::Ordering::Relaxed);
+                        self.unwatchable = Some(needing_watch)
+                    }
                 }
             }
+            POLLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             // Poll the keys the hardware can't watch. The time left counts whole milliseconds. Counting the
             // least time slept only delays a debounce, it never ends one early.
             Timer::after_millis(1).await;
