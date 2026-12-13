@@ -50,10 +50,20 @@ direct_pin_low_active = true
 
 # Debouncer mode, "default" or "fast". Default is "default"
 debouncer = "default"
-# Debounce held keys in hardware with PPI: nRF52840 col2row matrices with `async_matrix` only. Default is false
-ppi = false
 # Bootmagic: jump to the chip's USB bootloader when the key at (row, col) is held at boot. Optional
 bootmagic = [0, 0]
+
+# matrix_type = "ppi" only, optional: the peripherals the matrix may use, by number, so other code can use the rest.
+# Each list left out takes every one the BLE stack leaves free (the values below); an empty list takes none. Keys
+# that don't fit are polled. One held key needs 2 PPI channels and 2 GPIOTE channels; more need a TIMER each; keys
+# on more than one column need a PPI group per column and an EGU. In a split keyboard, each half has its own
+# [split.central.matrix.ppi] or [split.peripheral.matrix.ppi]
+[matrix.ppi]
+ppi_channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+ppi_groups = [0, 1, 2, 3]
+gpiote_channels = [0, 1, 2, 3, 4, 5, 6, 7]
+timers = [1, 2, 3, 4]
+egu = [1]
 
 # Layout info for the keyboard, this section is mandatory
 [layout]

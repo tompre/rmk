@@ -46,10 +46,32 @@ col_pins = ["P0_04", "P0_05"]
 matrix_scan_interval_us = 1000
 ```
 
-It uses RTC2, TIMER1–4, EGU1, GPIOTE channels 0–7, PPI channels 0–16 and PPI groups 0–3, so nothing else in the
-firmware can use them. It watches up to 4 held keys, on up to 4 columns. It takes no `debouncer` setting: it
-always debounces like the default debouncer. When more keys are held, or their wiring needs more PPI channels, it
-polls instead. See the [design notes](../development/ppi_matrix) for the details.
+It takes no `debouncer` setting: it always debounces like the default debouncer. When the held keys don't fit the
+hardware it was given, it polls instead. See the [design notes](../development/ppi_matrix) for the details.
+
+By default it uses RTC2 and every peripheral the BLE stack leaves free: PPI channels 0–16, PPI groups 0–3, GPIOTE
+channels 0–7, TIMER1–4 and EGU1. Nothing else in the firmware can use those. If other code needs some of them, list
+the ones the matrix may use, by number. A list left out takes the default; an empty list takes none:
+
+```toml
+[matrix.ppi]
+ppi_channels = [0, 1, 2, 3, 4, 5, 6, 7]
+ppi_groups = [0, 1]
+gpiote_channels = [4, 5, 6, 7]
+timers = [1, 2]
+egu = [1]
+```
+
+What the held keys need:
+
+| Held keys | PPI channels | GPIOTE channels | TIMERs | PPI groups | EGU |
+|---|---|---|---|---|---|
+| 1 | 2 | 2 | 0 | 0 | no |
+| 2–4 on one column | 2 + ⌈keys / 2⌉ + keys | 1 + keys | one per key | 0 | no |
+| 2–4 on 2–4 columns | up to 17 | columns + rows | one per key | one per column | yes |
+
+The build fails if the matrix gets fewer than 2 PPI channels or 2 GPIOTE channels, as it couldn't watch a single key.
+In a split keyboard each half has its own list, in `[split.central.matrix.ppi]` or `[split.peripheral.matrix.ppi]`.
 
 ### Direct Pin Matrix
 
