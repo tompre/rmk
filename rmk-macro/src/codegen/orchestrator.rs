@@ -556,7 +556,13 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                     }
                 }
                 MatrixType::Ppi => {
-                    let matrix_new = expand_ppi_matrix_new(quote!(ROW), quote!(COL), 0, 0);
+                    let matrix_new = expand_ppi_matrix_new(
+                        quote!(ROW),
+                        quote!(COL),
+                        0,
+                        0,
+                        &matrix_config.ppi.clone().unwrap_or_default(),
+                    );
                     quote! {
                         #bootmagic
                         #matrix_new
@@ -595,6 +601,7 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                         quote!(#central_col),
                         central_row_offset,
                         central_col_offset,
+                        &split_config.central.matrix.ppi.clone().unwrap_or_default(),
                     );
                     quote! {
                         #bootmagic

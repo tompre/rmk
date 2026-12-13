@@ -540,9 +540,13 @@ pub(crate) fn expand_gpio_interrupts(
         };
         interrupts.entry(interrupt).or_default().push(handler);
     }
-    // The PPI matrix wakes the CPU through its per-key counters and EGU1.
+    // The PPI matrix wakes the CPU through RTC2, its counter TIMERs and its EGU.
     if matches!(matrix.matrix_type, MatrixType::Ppi) {
-        for irq in ["TIMER1", "TIMER2", "TIMER3", "TIMER4", "EGU1_SWI1"] {
+        let ppi = matrix.ppi.clone().unwrap_or_default();
+        let irqs = (ppi.timers.iter().map(|timer| format!("TIMER{timer}")))
+            .chain(ppi.egu.iter().map(|egu| format!("EGU{egu}_SWI{egu}")))
+            .chain(["RTC2".to_string()]);
+        for irq in irqs {
             interrupts
                 .entry(format_ident!("{irq}"))
                 .or_default()

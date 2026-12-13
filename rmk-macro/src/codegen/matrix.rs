@@ -3,7 +3,7 @@
 use quote::{format_ident, quote};
 use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
-    BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, UniBodyConfig,
+    BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, PpiConfig, UniBodyConfig,
 };
 
 use super::chip::gpio::{
@@ -260,13 +260,26 @@ pub(crate) fn expand_ppi_matrix_pins(
     }
 }
 
-/// Construct a PPI matrix from `row_pins` and `col_pins`. It debounces in hardware, so it takes no debouncer.
+/// Construct a PPI matrix from `row_pins` and `col_pins`, on the peripherals `ppi` lists. It debounces in
+/// hardware, so it takes no debouncer.
 pub(crate) fn expand_ppi_matrix_new(
     rows: proc_macro2::TokenStream,
     cols: proc_macro2::TokenStream,
     row_offset: usize,
     col_offset: usize,
+    ppi: &PpiConfig,
 ) -> proc_macro2::TokenStream {
+    let ids = |prefix: &str, ids: &[u8]| -> Vec<_> {
+        ids.iter().map(|id| format_ident!("{prefix}{id}")).collect()
+    };
+    let timers = ids("TIMER", &ppi.timers);
+    let gpiote_channels = ids("GPIOTE_CH", &ppi.gpiote_channels);
+    let ppi_groups = ids("PPI_GROUP", &ppi.ppi_groups);
+    let ppi_channels = ids("PPI_CH", &ppi.ppi_channels);
+    let egu = match ids("EGU", &ppi.egu).first() {
+        Some(egu) => quote! { p.#egu },
+        None => quote! { () },
+    };
     quote! {
         let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
             ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
@@ -274,15 +287,11 @@ pub(crate) fn expand_ppi_matrix_new(
                 col_pins,
                 ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
                     rtc: p.RTC2,
-                    egu: p.EGU1,
-                    timers: (p.TIMER1, p.TIMER2, p.TIMER3, p.TIMER4),
-                    pulse_channels: (p.GPIOTE_CH0, p.GPIOTE_CH1, p.GPIOTE_CH2, p.GPIOTE_CH3),
-                    ppi_groups: (p.PPI_GROUP0, p.PPI_GROUP1, p.PPI_GROUP2, p.PPI_GROUP3),
-                    sense_channels: (p.GPIOTE_CH4, p.GPIOTE_CH5, p.GPIOTE_CH6, p.GPIOTE_CH7),
-                    ppi_channels: (
-                        p.PPI_CH0, p.PPI_CH1, p.PPI_CH2, p.PPI_CH3, p.PPI_CH4, p.PPI_CH5, p.PPI_CH6, p.PPI_CH7, p.PPI_CH8,
-                        p.PPI_CH9, p.PPI_CH10, p.PPI_CH11, p.PPI_CH12, p.PPI_CH13, p.PPI_CH14, p.PPI_CH15, p.PPI_CH16,
-                    ),
+                    egu: #egu,
+                    timers: (#(p.#timers,)*),
+                    gpiote_channels: (#(p.#gpiote_channels,)*),
+                    ppi_groups: (#(p.#ppi_groups,)*),
+                    ppi_channels: (#(p.#ppi_channels,)*),
                 },
                 Irqs,
             ),

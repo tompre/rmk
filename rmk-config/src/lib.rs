@@ -677,6 +677,9 @@ pub struct MatrixConfig {
     pub row2col: bool,
     pub debouncer: DebouncerType,
     pub bootmagic: Option<(u8, u8)>,
+    /// The peripherals of `matrix_type = "ppi"`. Leaving it out gives the matrix every one that the BLE stack leaves
+    /// free.
+    pub ppi: Option<PpiConfig>,
 }
 
 impl Default for MatrixConfig {
@@ -690,6 +693,37 @@ impl Default for MatrixConfig {
             row2col: false,
             debouncer: DebouncerType::default(),
             bootmagic: None,
+            ppi: None,
+        }
+    }
+}
+
+/// The peripherals `matrix_type = "ppi"` may use, by number, so it can share them with other code. A list left out
+/// takes every one of its kind that the BLE stack leaves free; an empty list takes none. Keys that don't fit the
+/// peripherals are polled.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PpiConfig {
+    /// PPI channels, 0–16. One key needs 2.
+    pub ppi_channels: Vec<u8>,
+    /// PPI groups, 0–5. Keys on more than one output pin need one per output pin.
+    pub ppi_groups: Vec<u8>,
+    /// GPIOTE channels, 0–7: one per watched output pin and per watched input pin.
+    pub gpiote_channels: Vec<u8>,
+    /// TIMERs, 1–4: one per watched key when more than one key is watched.
+    pub timers: Vec<u8>,
+    /// At most one EGU, 1–5. Keys on more than one output pin need it.
+    pub egu: Vec<u8>,
+}
+
+impl Default for PpiConfig {
+    fn default() -> Self {
+        Self {
+            ppi_channels: (0..=16).collect(),
+            ppi_groups: (0..=3).collect(),
+            gpiote_channels: (0..=7).collect(),
+            timers: (1..=4).collect(),
+            egu: vec![1],
         }
     }
 }

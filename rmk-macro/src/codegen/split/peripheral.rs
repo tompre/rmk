@@ -444,7 +444,13 @@ fn expand_split_peripheral(
                     .expect("split.peripheral.matrix.col_pins is required"),
                 async_matrix,
             ));
-            let matrix_new = expand_ppi_matrix_new(quote!(#row), quote!(#col), 0, 0);
+            let matrix_new = expand_ppi_matrix_new(
+                quote!(#row),
+                quote!(#col),
+                0,
+                0,
+                &peripheral_config.matrix.ppi.clone().unwrap_or_default(),
+            );
             matrix_config.extend(quote! {
                 #bootmagic
                 #matrix_new
