@@ -12,6 +12,51 @@ use crate::event::{KeyboardEvent, publish_event_async};
 #[cfg(feature = "nrf52840")]
 pub mod nrf_ppi;
 
+/// Test build: what the matrix did since boot, indexed by the constants in [`stat`].
+pub static STATS: [core::sync::atomic::AtomicU32; stat::COUNT] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; stat::COUNT];
+
+/// Indices into [`STATS`] and their names, for a stats dump.
+pub mod stat {
+    /// Matrix loop passes: each one is a CPU wake for the matrix.
+    pub const PASSES: usize = 0;
+    /// Milliseconds slept polling, because the hardware couldn't watch the keys.
+    pub const POLL_MS: usize = 1;
+    /// Watches with no key, waiting for any press.
+    pub const WATCH_IDLE: usize = 2;
+    /// Watches of one key, which RTC2 counts.
+    pub const WATCH_SINGLE: usize = 3;
+    /// Watches of several keys on one output pin.
+    pub const WATCH_COLUMN: usize = 4;
+    /// Watches of keys on several output pins.
+    pub const WATCH_COLUMNS: usize = 5;
+    /// Milliseconds slept in each kind of watch with keys.
+    pub const MS_SINGLE: usize = 6;
+    pub const MS_COLUMN: usize = 7;
+    pub const MS_COLUMNS: usize = 8;
+    /// Watches refused, by the resource that ran out.
+    pub const FULL_KEYS: usize = 9;
+    pub const FULL_TIMERS: usize = 10;
+    pub const FULL_COLUMNS: usize = 11;
+    pub const FULL_GPIOTE: usize = 12;
+    pub const FULL_PPI: usize = 13;
+    /// Why a watch with keys woke: the hardware (a counter, RTC2 or the EGU), an unwatched press, or a press
+    /// debounce ending.
+    pub const WAKE_HW: usize = 14;
+    pub const WAKE_PRESS: usize = 15;
+    pub const WAKE_DEADLINE: usize = 16;
+    pub const COUNT: usize = 17;
+    pub const NAMES: [&str; COUNT] = [
+        "passes", "poll_ms", "w_idle", "w_1key", "w_col", "w_cols", "ms_1key", "ms_col", "ms_cols", "f_keys",
+        "f_timer", "f_cols", "f_gpiote", "f_ppi", "wk_hw", "wk_press", "wk_dline",
+    ];
+}
+
+/// Test build: add `n` to the count at index `i` of [`STATS`].
+pub(crate) fn count(i: usize, n: u32) {
+    STATS[i].fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
 /// much latency.
 const DEBOUNCE_MS: u8 = {
@@ -168,6 +213,7 @@ impl<
 {
     async fn run(&mut self) -> ! {
         loop {
+            count(stat::PASSES, 1);
             // Debounce every key on its new reading and report the keys that changed.
             let active = self.driver.scan();
             for col in 0..COL {
@@ -191,6 +237,7 @@ impl<
             // Poll the keys the hardware can't watch. The time left counts whole milliseconds. Counting the
             // least time slept only delays a debounce, it never ends one early.
             Timer::after_millis(1).await;
+            count(stat::POLL_MS, 1);
             self.keys.count_down(1);
         }
     }

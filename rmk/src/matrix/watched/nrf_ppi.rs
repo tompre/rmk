@@ -34,7 +34,7 @@ use core::future::{pending, poll_fn};
 use core::marker::PhantomData;
 use core::task::Poll;
 
-use embassy_futures::select::{select_array, select3};
+use embassy_futures::select::{Either3, select_array, select3};
 use embassy_nrf::gpio::{Input, InterruptHandler as GpioInterruptHandler, Level, Output, OutputDrive, Pin, Pull};
 use embassy_nrf::gpiote::GpiotePin;
 use embassy_nrf::interrupt::typelevel::{self, Binding, Handler};
@@ -49,7 +49,7 @@ use futures::future::Either;
 use heapless::Vec;
 use rmk_types::key_position::KeyPos;
 
-use super::{DEBOUNCE_MS, KeyStates, WatchedKey, WatchedMatrixDriver, WatcherFull};
+use super::{DEBOUNCE_MS, KeyStates, WatchedKey, WatchedMatrixDriver, WatcherFull, count, stat};
 use crate::MATRIX_SCAN_INTERVAL_US;
 
 /// The most keys the driver watches together: one per counter TIMER, TIMER1–4.
@@ -178,7 +178,10 @@ impl<const ROW: usize, const COL: usize, R: PpiResources> WatchedMatrixDriver<RO
     async fn watch(&mut self, keys: &mut KeyStates<ROW, COL>) -> Result<(), WatcherFull> {
         let mut watched = Watched::default();
         for (pos, key) in keys.needing_watch() {
-            watched.slots.push(Slot { pos, key }).map_err(|_| WatcherFull)?;
+            watched.slots.push(Slot { pos, key }).map_err(|_| {
+                count(stat::FULL_KEYS, 1);
+                WatcherFull
+            })?;
             // Each slot adds at most one output and one input pin.
             if !lists(&watched.outputs, pos.col) {
                 watched.outputs.push(pos.col).ok();
@@ -190,13 +193,21 @@ impl<const ROW: usize, const COL: usize, R: PpiResources> WatchedMatrixDriver<RO
         // One key clocks RTC2 itself. More keys need a counter each, and more output pins a PPI group each and EGU
         // to chain their windows. Each pin takes a GPIOTE channel.
         let (slots, windows) = (watched.slots.len(), watched.outputs.len());
-        if (slots > 1 && slots > R::COUNTERS.len())
-            || (windows > 1
-                && (R::EGU.is_none()
-                    || windows > R::PPI_GROUPS.count_ones() as usize
-                    || windows > WindowClock::MAX_WINDOWS))
-            || windows + watched.inputs.len() > R::GPIOTE_CHANNELS.count_ones() as usize
+        let full = if slots > 1 && slots > R::COUNTERS.len() {
+            Some(stat::FULL_TIMERS)
+        } else if windows > 1
+            && (R::EGU.is_none()
+                || windows > R::PPI_GROUPS.count_ones() as usize
+                || windows > WindowClock::MAX_WINDOWS)
         {
+            Some(stat::FULL_COLUMNS)
+        } else if windows + watched.inputs.len() > R::GPIOTE_CHANNELS.count_ones() as usize {
+            Some(stat::FULL_GPIOTE)
+        } else {
+            None
+        };
+        if let Some(full) = full {
+            count(full, 1);
             return Err(WatcherFull);
         }
         // Output pins of unwatched keys go HIGH, so a press on one raises its input pin.
@@ -206,15 +217,23 @@ impl<const ROW: usize, const COL: usize, R: PpiResources> WatchedMatrixDriver<RO
             }
         }
         if watched.slots.is_empty() {
+            count(stat::WATCH_IDLE, 1);
             self.pins.wait_for_unwatched_high(&[]).await;
             return Ok(());
         }
         let self_clocked = slots == 1;
         let enable = if self_clocked {
-            self.wiring.link_self_clocked::<R>()?
+            self.wiring.link_self_clocked::<R>()
         } else {
-            self.wiring.link::<R>(&watched)?
+            self.wiring.link::<R>(&watched)
+        }
+        .inspect_err(|_| count(stat::FULL_PPI, 1))?;
+        let (watch_stat, ms_stat) = match (slots, windows) {
+            (1, _) => (stat::WATCH_SINGLE, stat::MS_SINGLE),
+            (_, 1) => (stat::WATCH_COLUMN, stat::MS_COLUMN),
+            _ => (stat::WATCH_COLUMNS, stat::MS_COLUMNS),
         };
+        count(watch_stat, 1);
 
         let clock = self.clock.stopped();
         let counting = Counting::start(if self_clocked { &[] } else { R::COUNTERS }, &watched.slots);
@@ -234,6 +253,7 @@ impl<const ROW: usize, const COL: usize, R: PpiResources> WatchedMatrixDriver<RO
         // again, the unwatched ones still HIGH, so an input pin that reads high is held by an unwatched key,
         // which hides the edges of the watched keys on it.
         // Only the sleep counts, not the setup before it, so a press debounce never ends early.
+        count(ms_stat, (woke_at - slept_at).as_millis() as u32);
         let slept = (woke_at - slept_at).as_millis().min(DEBOUNCE_MS.into()) as u8;
         for (i, slot) in watched.slots.iter().enumerate() {
             let masked = self.pins.rows[slot.pos.row as usize].pin.is_high();
@@ -357,7 +377,14 @@ impl<'s, const ROW: usize, const COL: usize> Sampling<'s, ROW, COL> {
             Some(at) => Either::Left(Timer::at(at)),
             None => Either::Right(pending()),
         };
-        select3(interrupt, unwatched_press, deadline).await;
+        count(
+            match select3(interrupt, unwatched_press, deadline).await {
+                Either3::First(_) => stat::WAKE_HW,
+                Either3::Second(_) => stat::WAKE_PRESS,
+                Either3::Third(_) => stat::WAKE_DEADLINE,
+            },
+            1,
+        );
         // Reading a running RTC can fire a COMPARE event twice (anomaly 179), which would COUNT a present key as
         // absent, so read it only when it counts a single key.
         let count = match self.watched.slots[..] {
