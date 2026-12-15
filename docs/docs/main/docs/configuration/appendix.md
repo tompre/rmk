@@ -53,18 +53,13 @@ debouncer = "default"
 # Bootmagic: jump to the chip's USB bootloader when the key at (row, col) is held at boot. Optional
 bootmagic = [0, 0]
 
-# Advanced, matrix_type = "ppi" only: the peripherals the matrix may use, by number, so other code can use the rest.
-# Leave it out unless your own code uses PPI, GPIOTE, TIMER or EGU peripherals; nothing else in RMK does.
-# Each list left out takes every one the BLE stack leaves free (the values below); an empty list takes none. Keys
-# that don't fit are polled. One held key needs 2 PPI channels and 2 GPIOTE channels; more need a TIMER each; keys
-# on more than one column need a PPI group per column and an EGU. In a split keyboard, each half has its own
-# [split.central.matrix.ppi] or [split.peripheral.matrix.ppi]
+# Advanced, matrix_type = "ppi" only: the two PPI channels (0–16) and two GPIOTE channels (0–7) the matrix takes,
+# so other code can use the rest. Leave it out unless your own code uses them; nothing else in RMK does. The values
+# below are the defaults. In a split keyboard, each half has its own [split.central.matrix.ppi] or
+# [split.peripheral.matrix.ppi]
 [matrix.ppi]
-ppi_channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-ppi_groups = [0, 1, 2, 3]
-gpiote_channels = [0, 1, 2, 3, 4, 5, 6, 7]
-timers = [1, 2, 3, 4]
-egu = [1]
+ppi_channels = [0, 1]
+gpiote_channels = [0, 1]
 
 # Layout info for the keyboard, this section is mandatory
 [layout]

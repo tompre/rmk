@@ -31,9 +31,11 @@ timebase. Smaller gaps trade higher activity for more frequent sampling.
 
 ### Hardware-debounced matrix (nRF52840)
 
-On the nRF52840, the `ppi` matrix debounces held keys in hardware, with PPI, so the CPU sleeps while keys are held
+On the nRF52840, the `ppi` matrix debounces a held key in hardware, with PPI, so the CPU sleeps while it is held
 instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 105 µA
-instead of 1.48 mA. It's a matrix type of its own, for col2row matrices with the `async_matrix` feature:
+instead of 1.48 mA. Two or more held keys are polled, as with the normal matrix, but in daily use a single key covers
+about 95 % of the time keys are held. It's a matrix type of its own, for col2row matrices with the `async_matrix`
+feature:
 
 ```toml
 [matrix]
@@ -42,42 +44,26 @@ row_pins = ["P0_02", "P0_03"]
 col_pins = ["P0_04", "P0_05"]
 
 [rmk]
-# One sample per key per interval. At least 123 µs, and 214, 306 or 397 µs to hold keys on 2, 3 or 4 columns.
+# One sample per interval. At least 123 µs.
 matrix_scan_interval_us = 1000
 ```
 
-It takes no `debouncer` setting: it always debounces like the default debouncer. When the held keys don't fit the
-hardware it was given, it polls instead. See the [design notes](../development/ppi_matrix) for the details.
+It takes no `debouncer` setting: it always debounces like the default debouncer. It uses RTC2, PPI channels 0 and 1,
+and GPIOTE channels 0 and 1. Nothing else in RMK uses them, so most keyboards need no other setting. See the
+[design notes](../development/ppi_matrix) for the details.
 
-It uses RTC2 and the PPI, GPIOTE, TIMER and EGU peripherals the BLE stack leaves free. Nothing else in RMK uses them,
-so most keyboards need no other setting.
+#### Advanced: leave channels to other code
 
-#### Advanced: leave peripherals to other code
-
-Only firmware with its own code on these peripherals, such as a custom radio protocol, needs this. By default the
-matrix takes PPI channels 0–16, PPI groups 0–3, GPIOTE channels 0–7, TIMER1–4 and EGU1. To leave some to other code,
-list the ones the matrix may use, by number. A list left out takes the default; an empty list takes none:
+Only firmware with its own code on these channels, such as a custom radio protocol, needs this. To give the matrix
+other ones, list two of each kind: PPI channels of 0–16 and GPIOTE channels of 0–7.
 
 ```toml
 [matrix.ppi]
-ppi_channels = [0, 1, 2, 3, 4, 5, 6, 7]
-ppi_groups = [0, 1]
-gpiote_channels = [4, 5, 6, 7]
-timers = [1, 2]
-egu = [1]
+ppi_channels = [5, 9]
+gpiote_channels = [3, 6]
 ```
 
-What the held keys need. The first row covers most of the time keys are held, so the smallest lists save almost as
-much power as the default:
-
-| Held keys | PPI channels | GPIOTE channels | TIMERs | PPI groups | EGU |
-|---|---|---|---|---|---|
-| 1 | 2 | 2 | 0 | 0 | no |
-| 2–4 on one column | 2 + ⌈keys / 2⌉ + keys | 1 + keys | one per key | 0 | no |
-| 2–4 on 2–4 columns | up to 17 | columns + rows | one per key | one per column | yes |
-
-The build fails if the matrix gets fewer than 2 PPI channels or 2 GPIOTE channels, as it couldn't watch a single key.
-In a split keyboard each half has its own list, in `[split.central.matrix.ppi]` or `[split.peripheral.matrix.ppi]`.
+In a split keyboard each half has its own, in `[split.central.matrix.ppi]` or `[split.peripheral.matrix.ppi]`.
 
 ### Direct Pin Matrix
 

@@ -69,7 +69,7 @@ RMK supports three matrix types:
 # Or: direct pin connection (no matrix)
 matrix_type = "direct_pin"
 
-# Or, on the nRF52840: a normal matrix whose held keys are debounced in hardware, so the CPU sleeps while they are held
+# Or, on the nRF52840: a normal matrix whose held key is debounced in hardware, so the CPU sleeps while it is held
 matrix_type = "ppi"
 ```
 
