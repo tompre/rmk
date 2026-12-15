@@ -16,7 +16,7 @@
 //! runs it touches RTC2 only from the interrupt and once the PPI links are off.
 
 use core::future::{pending, poll_fn};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use core::task::Poll;
 
 use embassy_futures::select::{select_array, select3};
@@ -258,6 +258,9 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
             rtc.events_compare(cc).write_value(0);
         }
         WOKE.store(false, Ordering::Relaxed);
+        // Keep the store before the interrupt can fire: the register writes below are volatile, which doesn't
+        // order them against it.
+        compiler_fence(Ordering::SeqCst);
         rtc.intenset().write(|w| {
             w.set_compare(CC_FIRST_ABSENCE, key.active());
             w.set_compare(CC_CONFIRMED_ABSENCE, key.pressed());
@@ -287,8 +290,8 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
         };
         select3(interrupt, unwatched_press, deadline).await;
         let woke_at = Instant::now();
-        // Stop the loop before reading the count, so the count holds the sample and a doubled COMPARE event
-        // (anomaly 179) can't trigger a pulse.
+        // Stop the loop before reading the count, so no edge clears it and a doubled COMPARE event (anomaly 179)
+        // can't start a pulse.
         pac::PPI.chenclr().write(|w| w.0 = self.driver.links);
         (woke_at, pac::RTC2.counter().read().counter())
     }

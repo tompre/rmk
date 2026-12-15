@@ -51,7 +51,8 @@ impl<const ROW: usize, const COL: usize> KeyStates<ROW, COL> {
     }
 
     /// Take what the driver sampled for a key: `None` if it reads its reported state, or the
-    /// milliseconds left until it changes. A debounce that ran out changes the key at the next update.
+    /// milliseconds left until it changes. A debounce that ran out ends at the next update, which changes the key
+    /// only if it still reads changed.
     pub fn set_time_left(&mut self, pos: KeyPos, time_left: Option<u8>) {
         let key = &mut self.0[pos.col as usize][pos.row as usize];
         let pressed = key.is_some_and(WatchedKey::pressed);
@@ -123,8 +124,7 @@ pub trait WatchedMatrixDriver<const ROW: usize, const COL: usize> {
 
     /// Sleep until any key is pressed, or until a key [`KeyStates::needing_watch`] may have changed while the
     /// hardware watched it. Then [`KeyStates::set_time_left`] for each watched key: the matrix alone changes the
-    /// reported state. Fails before it sleeps if the hardware can't watch the keys together, which depends only on
-    /// which keys need watching.
+    /// reported state. Fails before it sleeps if the hardware can't watch the keys together.
     async fn watch(&mut self, keys: &mut KeyStates<ROW, COL>) -> Result<(), WatcherFull>;
 }
 
