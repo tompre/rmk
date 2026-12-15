@@ -4,7 +4,7 @@ The keyboard matrix is the core hardware system responsible for scanning switche
 
 ## Matrix Types in RMK
 
-RMK provides four built-in matrix implementations to match different hardware designs:
+RMK provides five built-in matrix implementations to match different hardware designs:
 
 ### Normal Matrix
 
@@ -33,9 +33,8 @@ timebase. Smaller gaps trade higher activity for more frequent sampling.
 
 On the nRF52840, the `ppi` matrix debounces a held key in hardware, with PPI, so the CPU sleeps while it is held
 instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 105 µA
-instead of 1.48 mA. Two or more held keys are polled, as with the normal matrix, but in daily use a single key covers
-about 95 % of the time keys are held. It's a matrix type of its own, for col2row matrices with the `async_matrix`
-feature:
+instead of 1.48 mA. Two or more held keys are polled every 1 ms, but in daily use a single key covers 93–95 % of
+the time keys are held. It's a matrix type of its own, for col2row matrices with the `async_matrix` feature:
 
 ```toml
 [matrix]
@@ -44,13 +43,13 @@ row_pins = ["P0_02", "P0_03"]
 col_pins = ["P0_04", "P0_05"]
 
 [rmk]
-# One sample per interval. At least 123 µs.
+# One sample per interval. Required: the matrix needs at least 123 µs, and the default is 100 µs.
 matrix_scan_interval_us = 1000
 ```
 
-It takes no `debouncer` setting: it always debounces like the default debouncer. It uses RTC2, PPI channels 0 and 1,
-and GPIOTE channels 0 and 1. Nothing else in RMK uses them, so most keyboards need no other setting. See the
-[design notes](../development/ppi_matrix) for the details.
+It takes no `debouncer` setting: it always debounces like the default debouncer, and needs a `debounce_time` of
+1–255 ms. It uses RTC2, PPI channels 0 and 1, and GPIOTE channels 0 and 1. Nothing else in RMK uses them, so most
+keyboards need no other setting.
 
 #### Advanced: leave channels to other code
 
