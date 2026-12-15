@@ -189,6 +189,24 @@ to 68 µA by then):
 That's 37–47 µA for the held key, down from 62 µA when it counted in a TIMER. Most of what's left is likely the
 GPIOTE input channel in event mode, which keeps a high-frequency clock running.
 
+### Daily use
+
+Over 31 hours of normal use, counters in a test build recorded how long each number of keys was held. The keyboard
+was a split with a 10 F supercap pack in each half. The central had TIMERs for 2 held keys. The peripheral had only
+the single-key mode, so it polled whenever 2 or more keys were held.
+
+| In 8 typing hours | Central | Peripheral |
+|---|---|---|
+| Keystrokes | 7,833 | 7,931 |
+| Held time with 1 key | 93.3 % | 94.7 % |
+| Held time with 2 keys | 5.5 % | 4.5 % |
+| Held time with 3 or more keys, mostly a 5-key chord that printed the counters | 1.2 % | 0.7 % |
+| Time polled | 18 s | 58 s |
+
+The peripheral's battery level showed 26 µA idle at night and 43 µA over 7.4 h of typing. Keys were held without
+polling for 815 s of those hours; polling them would have taken about 0.3 mAh more, as much as the 7.4 h used in
+all. Polling its 2-key holds cost about 0.02 mAh.
+
 ## Known limits
 
 - **H1 isn't scoped directly.** Chains of 2 and 3 watched output pins ran on hardware without wakes, but the output pins haven't been scoped.

@@ -32,7 +32,7 @@ timebase. Smaller gaps trade higher activity for more frequent sampling.
 ### Hardware-debounced matrix (nRF52840)
 
 On the nRF52840, the `ppi` matrix debounces held keys in hardware, with PPI, so the CPU sleeps while keys are held
-instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 0.12 mA
+instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 105 µA
 instead of 1.48 mA. It's a matrix type of its own, for col2row matrices with the `async_matrix` feature:
 
 ```toml
@@ -49,9 +49,14 @@ matrix_scan_interval_us = 1000
 It takes no `debouncer` setting: it always debounces like the default debouncer. When the held keys don't fit the
 hardware it was given, it polls instead. See the [design notes](../development/ppi_matrix) for the details.
 
-By default it uses RTC2 and every peripheral the BLE stack leaves free: PPI channels 0–16, PPI groups 0–3, GPIOTE
-channels 0–7, TIMER1–4 and EGU1. Nothing else in the firmware can use those. If other code needs some of them, list
-the ones the matrix may use, by number. A list left out takes the default; an empty list takes none:
+It uses RTC2 and the PPI, GPIOTE, TIMER and EGU peripherals the BLE stack leaves free. Nothing else in RMK uses them,
+so most keyboards need no other setting.
+
+#### Advanced: leave peripherals to other code
+
+Only firmware with its own code on these peripherals, such as a custom radio protocol, needs this. By default the
+matrix takes PPI channels 0–16, PPI groups 0–3, GPIOTE channels 0–7, TIMER1–4 and EGU1. To leave some to other code,
+list the ones the matrix may use, by number. A list left out takes the default; an empty list takes none:
 
 ```toml
 [matrix.ppi]
@@ -62,7 +67,8 @@ timers = [1, 2]
 egu = [1]
 ```
 
-What the held keys need:
+What the held keys need. The first row covers most of the time keys are held, so the smallest lists save almost as
+much power as the default:
 
 | Held keys | PPI channels | GPIOTE channels | TIMERs | PPI groups | EGU |
 |---|---|---|---|---|---|
