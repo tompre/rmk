@@ -260,7 +260,7 @@ pub(crate) fn expand_ppi_matrix_pins(
     }
 }
 
-/// Construct a PPI matrix from `row_pins` and `col_pins`, on the peripherals `ppi` lists. It debounces in
+/// Construct a PPI matrix from `row_pins` and `col_pins`, on RTC2 and the channels `ppi` lists. It debounces in
 /// hardware, so it takes no debouncer.
 pub(crate) fn expand_ppi_matrix_new(
     rows: proc_macro2::TokenStream,
@@ -269,30 +269,16 @@ pub(crate) fn expand_ppi_matrix_new(
     col_offset: usize,
     ppi: &PpiConfig,
 ) -> proc_macro2::TokenStream {
-    let ids = |prefix: &str, ids: &[u8]| -> Vec<_> {
-        ids.iter().map(|id| format_ident!("{prefix}{id}")).collect()
-    };
-    let timers = ids("TIMER", &ppi.timers);
-    let gpiote_channels = ids("GPIOTE_CH", &ppi.gpiote_channels);
-    let ppi_groups = ids("PPI_GROUP", &ppi.ppi_groups);
-    let ppi_channels = ids("PPI_CH", &ppi.ppi_channels);
-    let egu = match ids("EGU", &ppi.egu).first() {
-        Some(egu) => quote! { p.#egu },
-        None => quote! { () },
-    };
+    let ppi_channels = ppi.ppi_channels.iter().map(|id| format_ident!("PPI_CH{id}"));
+    let gpiote_channels = ppi.gpiote_channels.iter().map(|id| format_ident!("GPIOTE_CH{id}"));
     quote! {
         let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
             ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(
                 row_pins,
                 col_pins,
-                ::rmk::matrix::watched::nrf_ppi::PpiPeripherals {
-                    rtc: p.RTC2,
-                    egu: #egu,
-                    timers: (#(p.#timers,)*),
-                    gpiote_channels: (#(p.#gpiote_channels,)*),
-                    ppi_groups: (#(p.#ppi_groups,)*),
-                    ppi_channels: (#(p.#ppi_channels,)*),
-                },
+                p.RTC2,
+                (#(p.#ppi_channels),*),
+                (#(p.#gpiote_channels),*),
                 Irqs,
             ),
         );
