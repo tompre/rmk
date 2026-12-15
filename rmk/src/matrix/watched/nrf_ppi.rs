@@ -9,13 +9,14 @@
 //!
 //! The watched key clocks RTC2 itself. A compare starts the pulse, and the key's input edge ends the pulse and
 //! restarts RTC2. While the key is absent the pulse stays on and RTC2 runs on, so RTC2 counts the time since the
-//! key was last present, and its compares wake the CPU on the first absence and on a confirmed release. See
-//! `docs/docs/main/docs/development/ppi_matrix.md` for the full design.
+//! key was last present, and its compares wake the CPU on the first absence and on a confirmed release.
 //!
 //! The driver owns RTC2, two GPIOTE channels and two PPI channels. A CPU access to a running RTC can fire a COMPARE
-//! event twice (nRF52840 anomaly 179), so the CPU writes RTC2 only while no [`Sampling`] runs it.
+//! event twice (nRF52840 anomaly 179), so the CPU sets RTC2 up only while it is stopped, and while a [`Sampling`]
+//! runs it touches RTC2 only from the interrupt and once the PPI links are off.
 
 use core::future::{pending, poll_fn};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use embassy_futures::select::{select_array, select3};
@@ -34,7 +35,7 @@ use futures::future::Either;
 use rmk_types::key_position::KeyPos;
 
 use super::{DEBOUNCE_MS, KeyStates, WatchedKey, WatchedMatrixDriver, WatcherFull};
-use crate::MATRIX_SCAN_INTERVAL_US;
+use crate::{DEBOUNCE_THRESHOLD, MATRIX_SCAN_INTERVAL_US};
 
 /// MPSL owns interrupt priorities 0 and 1.
 const PRIORITY: Priority = Priority::P3;
@@ -94,6 +95,11 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
             core::assert!(
                 INTERVAL_TICKS >= MIN_CYCLE_TICKS,
                 "the PPI matrix needs a matrix_scan_interval_us of at least 123 (4 RTC ticks)"
+            );
+            // With no debounce, the confirmed-absence compare would fire on every pulse.
+            core::assert!(
+                DEBOUNCE_THRESHOLD >= 1,
+                "the PPI matrix needs a debounce time of at least 1 ms"
             );
         }
         let pulse = GpioteChannel(gpiote_channels.0.number());
@@ -168,11 +174,12 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
             WatchedKey::Pressing(left) => Some(slept_at + Duration::from_millis(left.into())),
             WatchedKey::Held | WatchedKey::Releasing(_) => None,
         };
-        let (woke_at, count) = sampling.sleep(key, press_debounce_end).await;
+        let (woke_at, count) = sampling.sleep(press_debounce_end).await;
 
         // Read the sample back. The PPI loop gave the pins back to GPIO: the watched output pin is LOW again, the
         // unwatched ones still HIGH, so an input pin that reads high is held by an unwatched key, which hides the
-        // watched key's edges.
+        // watched key's edges. Let the input pin discharge from the watched output pin first, as in `scan`.
+        cortex_m::asm::delay(64);
         let masked = self.rows[pos.row as usize].pin.is_high();
         // Whether the key was present at all during the watch.
         let seen = self.sense.event_in().read() != 0;
@@ -182,6 +189,8 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
         // Only the sleep counts, not the setup before it, so a press debounce never ends early.
         let slept = (woke_at - slept_at).as_millis().min(DEBOUNCE_MS.into()) as u8;
         let time_left = match key {
+            // A masked key may be present, so it keeps its reported state, and the scan right after decides.
+            WatchedKey::Held | WatchedKey::Releasing(_) if masked => None,
             // Whole milliseconds, rounded down, so a release debounce never ends early. The CPU wakes on a
             // confirmed release, so the count stays small.
             WatchedKey::Held | WatchedKey::Releasing(_) => (absent_ticks > 0).then(|| {
@@ -248,6 +257,7 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
         for cc in [CC_FIRST_ABSENCE, CC_CONFIRMED_ABSENCE] {
             rtc.events_compare(cc).write_value(0);
         }
+        WOKE.store(false, Ordering::Relaxed);
         rtc.intenset().write(|w| {
             w.set_compare(CC_FIRST_ABSENCE, key.active());
             w.set_compare(CC_CONFIRMED_ABSENCE, key.pressed());
@@ -258,17 +268,16 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
         Self { driver, row: pos.row }
     }
 
-    /// Sleep until the watched `key` may have changed, another key is pressed or `deadline` passes. Return when it
+    /// Sleep until the watched key may have changed, another key is pressed or `deadline` passes. Return when it
     /// woke and RTC2's count then.
-    async fn sleep(self, key: WatchedKey, deadline: Option<Instant>) -> (Instant, u32) {
-        let rtc = pac::RTC2;
+    async fn sleep(self, deadline: Option<Instant>) -> (Instant, u32) {
         let interrupt = poll_fn(|cx| {
             WAKER.register(cx.waker());
-            // The interrupt only wakes the task; the events stay set. Reading a running RTC can fire a COMPARE
-            // event twice (anomaly 179), which only repeats a pulse start or a wake here.
-            let woke = (key.active() && rtc.events_compare(CC_FIRST_ABSENCE).read() != 0)
-                || (key.pressed() && rtc.events_compare(CC_CONFIRMED_ABSENCE).read() != 0);
-            if woke { Poll::Ready(()) } else { Poll::Pending }
+            if WOKE.load(Ordering::Relaxed) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         });
         // A press of an unwatched key raises its input pin, as its output pin is HIGH.
         let unwatched_press = wait_for_unwatched_high(&mut self.driver.rows, Some(self.row));
@@ -277,7 +286,11 @@ impl<'d, const ROW: usize, const COL: usize> Sampling<'d, ROW, COL> {
             None => Either::Right(pending()),
         };
         select3(interrupt, unwatched_press, deadline).await;
-        (Instant::now(), rtc.counter().read().counter())
+        let woke_at = Instant::now();
+        // Stop the loop before reading the count, so the count holds the sample and a doubled COMPARE event
+        // (anomaly 179) can't trigger a pulse.
+        pac::PPI.chenclr().write(|w| w.0 = self.driver.links);
+        (woke_at, pac::RTC2.counter().read().counter())
     }
 }
 
@@ -353,9 +366,11 @@ impl GpioteChannel {
 }
 
 static WAKER: AtomicWaker = AtomicWaker::new();
+/// Set by the RTC2 interrupt, so the task doesn't read the running RTC to find out why it woke.
+static WOKE: AtomicBool = AtomicBool::new(false);
 
-/// Wakes the matrix from RTC2. The handler only disables the interrupt and wakes the task; the events stay set for
-/// the task to read.
+/// Wakes the matrix from RTC2. Only the compares the watched key needs enable the interrupt, so any interrupt is a
+/// wake. The handler disables it and wakes the task; the events stay set for the task to read.
 pub struct PpiInterruptHandler;
 
 impl Handler<typelevel::RTC2> for PpiInterruptHandler {
@@ -364,6 +379,7 @@ impl Handler<typelevel::RTC2> for PpiInterruptHandler {
         rtc.intenclr().write(|w| w.0 = u32::MAX);
         // Let the write land before returning, so the interrupt doesn't fire again.
         rtc.intenclr().read();
+        WOKE.store(true, Ordering::Relaxed);
         WAKER.wake();
     }
 }

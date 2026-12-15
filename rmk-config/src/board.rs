@@ -440,7 +440,7 @@ mod tests {
         let ppi = matrix.ppi.unwrap();
         assert_eq!(ppi.gpiote_channels, [3, 6]);
         assert_eq!(ppi.ppi_channels, PpiConfig::default().ppi_channels);
-        assert!(toml::from_str::<MatrixConfig>("matrix_type = \"ppi\"\n[ppi]\ntimers = [1]\n").is_err());
+        assert!(toml::from_str::<MatrixConfig>("matrix_type = \"ppi\"\n[ppi]\nchannels = [1]\n").is_err());
     }
 
     #[test]

@@ -13,12 +13,10 @@ use crate::event::{KeyboardEvent, publish_event_async};
 pub mod nrf_ppi;
 
 /// The debounce time in milliseconds. A byte is enough: a debounce near 255 ms would already add far too
-/// much latency.
-const DEBOUNCE_MS: u8 = {
-    core::assert!(
-        DEBOUNCE_THRESHOLD <= u8::MAX as u16,
-        "the debounce time must be at most 255 ms"
-    );
+/// much latency. [`WatchedMatrix::new`] rejects a longer one, so other `async_matrix` builds still compile.
+const DEBOUNCE_MS: u8 = if DEBOUNCE_THRESHOLD > u8::MAX as u16 {
+    u8::MAX
+} else {
     DEBOUNCE_THRESHOLD as u8
 };
 
@@ -86,27 +84,30 @@ impl WatchedKey {
         matches!(self, Self::Held | Self::Pressing(_))
     }
 
-    /// Debounce a key on a new reading, `None` being a released key that reads released. Returns whether it is
-    /// pressed now if it changed.
+    /// Debounce a key on a new reading, `None` being a released key that reads released, as `DefaultDebouncer`
+    /// does: a debounce that ran out changes the key only if this reading still differs from its reported state.
+    /// Returns whether it is pressed now if it changed.
     fn update(key: &mut Option<Self>, active: bool) -> Option<bool> {
-        // A debounce ends once its time runs out, even if this reading went back: the driver may have ended it
-        // while the CPU slept, before this reading.
-        let (pressed, changed) = match *key {
-            Some(Self::Pressing(0)) => (true, true),
-            Some(Self::Releasing(0)) => (false, true),
-            other => (other.is_some_and(Self::pressed), false),
-        };
-        // A reading that differs from the reported state starts a debounce, unless one runs already; one that
-        // matches ends it.
-        *key = match *key {
-            Some(debouncing @ (Self::Pressing(_) | Self::Releasing(_))) if !changed && active != pressed => {
-                Some(debouncing)
+        let pressed = key.is_some_and(Self::pressed);
+        if active == pressed {
+            *key = pressed.then_some(Self::Held);
+            return None;
+        }
+        match *key {
+            Some(Self::Pressing(0) | Self::Releasing(0)) => {
+                *key = active.then_some(Self::Held);
+                Some(active)
             }
-            _ if active == pressed => pressed.then_some(Self::Held),
-            _ if pressed => Some(Self::Releasing(DEBOUNCE_MS)),
-            _ => Some(Self::Pressing(DEBOUNCE_MS)),
-        };
-        changed.then_some(pressed)
+            Some(Self::Pressing(_) | Self::Releasing(_)) => None,
+            _ => {
+                *key = Some(if pressed {
+                    Self::Releasing(DEBOUNCE_MS)
+                } else {
+                    Self::Pressing(DEBOUNCE_MS)
+                });
+                None
+            }
+        }
     }
 }
 
@@ -136,9 +137,6 @@ pub struct WatchedMatrix<
 > {
     driver: D,
     keys: KeyStates<ROW, COL>,
-    /// Which keys needed watching, by `[col][row]`, when the driver last couldn't watch them together. The matrix
-    /// polls without asking the driver again until that changes, since every attempt would fail the same way.
-    unwatchable: Option<[[bool; ROW]; COL]>,
 }
 
 impl<
@@ -150,10 +148,15 @@ impl<
 > WatchedMatrix<D, ROW, COL, ROW_OFFSET, COL_OFFSET>
 {
     pub fn new(driver: D) -> Self {
+        const {
+            core::assert!(
+                DEBOUNCE_THRESHOLD <= u8::MAX as u16,
+                "the debounce time must be at most 255 ms"
+            );
+        }
         Self {
             driver,
             keys: KeyStates::RELEASED,
-            unwatchable: None,
         }
     }
 }
@@ -178,15 +181,8 @@ impl<
                     }
                 }
             }
-            let needing_watch = self.keys.0.map(|col| col.map(|key| key.is_some()));
-            if self.unwatchable != Some(needing_watch) {
-                match self.driver.watch(&mut self.keys).await {
-                    Ok(()) => {
-                        self.unwatchable = None;
-                        continue;
-                    }
-                    Err(WatcherFull) => self.unwatchable = Some(needing_watch),
-                }
+            if self.driver.watch(&mut self.keys).await.is_ok() {
+                continue;
             }
             // Poll the keys the hardware can't watch. The time left counts whole milliseconds. Counting the
             // least time slept only delays a debounce, it never ends one early.
@@ -198,10 +194,7 @@ impl<
 
 #[cfg(test)]
 mod tests {
-    use embassy_futures::select::select;
-
     use super::*;
-    use crate::test_support::test_block_on;
 
     const POS: KeyPos = KeyPos { row: 1, col: 0 };
 
@@ -210,19 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn key_changes_at_the_first_update_after_its_debounce_ran_out() {
+    fn debounce_that_ran_out_changes_the_key_only_if_it_still_reads_changed() {
         let mut keys = KeyStates::<2, 2>::RELEASED;
         assert_eq!(update(&mut keys, true), None);
         assert!(matches!(keys.needing_watch().next(), Some((pos, WatchedKey::Pressing(DEBOUNCE_MS))) if pos == POS));
+        keys.count_down(DEBOUNCE_MS);
+        // A glitch whose reading went back by the end of the debounce isn't a press.
+        assert_eq!(update(&mut keys, false), None);
+        assert!(keys.needing_watch().next().is_none());
+        update(&mut keys, true);
         keys.count_down(DEBOUNCE_MS - 1);
         assert_eq!(update(&mut keys, true), None);
         keys.count_down(1);
-        // The key changes even though the reading went back, and starts to debounce its release.
-        assert_eq!(update(&mut keys, false), Some(true));
-        assert!(matches!(
-            keys.needing_watch().next(),
-            Some((_, WatchedKey::Releasing(DEBOUNCE_MS)))
-        ));
+        assert_eq!(update(&mut keys, true), Some(true));
+        assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Held))));
     }
 
     #[test]
@@ -268,29 +262,5 @@ mod tests {
         ));
         keys.set_time_left(POS, None);
         assert!(matches!(keys.needing_watch().next(), Some((_, WatchedKey::Held))));
-    }
-
-    /// Fails every watch, like a driver whose hardware can't watch the held keys together.
-    struct Unwatchable {
-        watches: usize,
-    }
-
-    impl WatchedMatrixDriver<2, 2> for Unwatchable {
-        fn scan(&mut self) -> [[bool; 2]; 2] {
-            [[true, true], [false, false]]
-        }
-
-        async fn watch(&mut self, _keys: &mut KeyStates<2, 2>) -> Result<(), WatcherFull> {
-            self.watches += 1;
-            Err(WatcherFull)
-        }
-    }
-
-    #[test]
-    fn polling_asks_the_driver_again_only_once_other_keys_need_watching() {
-        let mut matrix = WatchedMatrix::<_, 2, 2>::new(Unwatchable { watches: 0 });
-        // Both keys press and debounce while the matrix polls, but the same two keys need watching throughout.
-        test_block_on(select(matrix.run(), Timer::after_millis(50)));
-        assert_eq!(matrix.driver.watches, 1);
     }
 }
