@@ -1,12 +1,12 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use rmk_config::DebouncerType;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipSeries, KeyInfo, MatrixConfig, MatrixType, UniBodyConfig,
 };
 use rmk_config::resolved::{Behavior, Hardware, Host, Identity, Keymap, Layout};
-use rmk_types::DEVICE_INFO_STRING_MAX_LEN;
+use rmk_config::DebouncerType;
 use rmk_types::ble::BLE_ADV_NAME_MAX_LEN;
+use rmk_types::DEVICE_INFO_STRING_MAX_LEN;
 
 use super::behavior::expand_behavior_config;
 use super::chip::bind_interrupt::expand_bind_interrupt;
@@ -561,7 +561,7 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                         quote!(COL),
                         0,
                         0,
-                        &matrix_config.ppi.clone().unwrap_or_default(),
+                        matrix_config.ppi.as_ref(),
                     );
                     quote! {
                         #bootmagic
@@ -601,7 +601,7 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                         quote!(#central_col),
                         central_row_offset,
                         central_col_offset,
-                        &split_config.central.matrix.ppi.clone().unwrap_or_default(),
+                        split_config.central.matrix.ppi.as_ref(),
                     );
                     quote! {
                         #bootmagic
@@ -669,35 +669,35 @@ mod tests {
 
     #[test]
     fn accepts_matching_feature_config_states() {
-        assert!(
-            validate_feature_config_parity(
-                &features(&["storage", "vial"]),
-                true,
-                true,
-                false,
-                false,
-            )
-            .is_ok()
-        );
+        assert!(validate_feature_config_parity(
+            &features(&["storage", "vial"]),
+            true,
+            true,
+            false,
+            false,
+        )
+        .is_ok());
         assert!(validate_feature_config_parity(&features(&[]), false, false, false, false).is_ok());
         assert!(
             validate_feature_config_parity(&features(&["storage"]), true, false, false, false)
                 .is_ok()
         );
-        assert!(
-            validate_feature_config_parity(
-                &features(&["storage", "rynk"]),
-                true,
-                false,
-                true,
-                false,
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_feature_config_parity(&features(&["dfu_lock"]), false, false, false, true,)
-                .is_ok()
-        );
+        assert!(validate_feature_config_parity(
+            &features(&["storage", "rynk"]),
+            true,
+            false,
+            true,
+            false,
+        )
+        .is_ok());
+        assert!(validate_feature_config_parity(
+            &features(&["dfu_lock"]),
+            false,
+            false,
+            false,
+            true,
+        )
+        .is_ok());
     }
 
     #[test]

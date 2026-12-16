@@ -105,7 +105,7 @@ impl KeyboardTomlConfig {
     }
 }
 
-/// Check the channels of a PPI matrix: two of each kind, which exist, the BLE stack leaves free, and differ.
+/// Check that a PPI matrix config selects two distinct free channels of each kind.
 fn validate_ppi(ppi: &PpiConfig, ctx: &str) -> Result<(), String> {
     for (name, ids, max) in [
         ("ppi_channels", &ppi.ppi_channels, 16),
@@ -113,18 +113,18 @@ fn validate_ppi(ppi: &PpiConfig, ctx: &str) -> Result<(), String> {
     ] {
         let &[a, b] = ids.as_slice() else {
             return Err(format!(
-                "keyboard.toml: {ctx} ppi.{name} lists {} channels, but the PPI matrix takes exactly 2",
+                "keyboard.toml: {ctx} `ppi.{name}` must list exactly 2 channels, got {}",
                 ids.len()
             ));
         };
         if a.max(b) > max {
             return Err(format!(
-                "keyboard.toml: {ctx} ppi.{name} lists {}, but the PPI matrix can use only 0–{max}: the BLE stack owns the others or they don't exist",
+                "keyboard.toml: {ctx} `ppi.{name}` channel {} is out of range (valid: 0–{max})",
                 a.max(b)
             ));
         }
         if a == b {
-            return Err(format!("keyboard.toml: {ctx} ppi.{name} lists {a} twice"));
+            return Err(format!("keyboard.toml: {ctx} `ppi.{name}` lists channel {a} twice"));
         }
     }
     Ok(())
@@ -133,24 +133,27 @@ fn validate_ppi(ppi: &PpiConfig, ctx: &str) -> Result<(), String> {
 /// Check a matrix's pin counts against its declared `rows`/`cols`. `row2col` only flips
 /// scan direction (In/Out pins), never the pin-list lengths, so there is no swap here.
 fn validate_matrix_dims(matrix: &MatrixConfig, rows: usize, cols: usize, ctx: &str) -> Result<(), String> {
+    if !matches!(matrix.matrix_type, MatrixType::Ppi) && matrix.ppi.is_some() {
+        return Err(format!(
+            "keyboard.toml: {ctx} sets `ppi`, which is only valid with `matrix_type = \"ppi\"`"
+        ));
+    }
     match matrix.matrix_type {
         MatrixType::Normal | MatrixType::Ppi => {
             if matches!(matrix.matrix_type, MatrixType::Ppi) {
                 if matrix.row2col {
                     return Err(format!(
-                        "keyboard.toml: {ctx} sets matrix_type = \"ppi\", which supports only col2row matrices"
+                        "keyboard.toml: {ctx} sets `matrix_type = \"ppi\"`, which supports only col2row matrices"
                     ));
                 }
                 if matrix.debouncer != DebouncerType::Default {
                     return Err(format!(
-                        "keyboard.toml: {ctx} sets matrix_type = \"ppi\", which debounces in hardware like the default debouncer, so it takes no debouncer"
+                        "keyboard.toml: {ctx} sets `matrix_type = \"ppi\"`, which does not support custom `debouncer` settings"
                     ));
                 }
-                validate_ppi(&matrix.ppi.clone().unwrap_or_default(), ctx)?;
-            } else if matrix.ppi.is_some() {
-                return Err(format!(
-                    "keyboard.toml: {ctx} sets ppi, which only matrix_type = \"ppi\" uses"
-                ));
+                if let Some(ppi) = &matrix.ppi {
+                    validate_ppi(ppi, ctx)?;
+                }
             }
             let row_pins = matrix.row_pins.as_ref().map_or(0, |v| v.len());
             let col_pins = matrix.col_pins.as_ref().map_or(0, |v| v.len());
@@ -166,11 +169,6 @@ fn validate_matrix_dims(matrix: &MatrixConfig, rows: usize, cols: usize, ctx: &s
             }
         }
         MatrixType::DirectPin => {
-            if matrix.ppi.is_some() {
-                return Err(format!(
-                    "keyboard.toml: {ctx} sets ppi, which only matrix_type = \"ppi\" uses"
-                ));
-            }
             let direct = matrix.direct_pins.as_ref();
             let n_rows = direct.map_or(0, |v| v.len());
             if n_rows != rows {
@@ -294,7 +292,7 @@ impl KeyboardTomlConfig {
                 match m.matrix_type {
                     MatrixType::Normal | MatrixType::Ppi => {
                         if m.row_pins.is_none() || m.col_pins.is_none() {
-                            return Err("`row_pins` and `col_pins` is required for normal matrix".to_string());
+                            return Err("`row_pins` and `col_pins` are required for normal and ppi matrices".to_string());
                         }
                     },
                     MatrixType::DirectPin => {

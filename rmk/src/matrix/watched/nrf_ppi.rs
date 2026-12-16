@@ -118,17 +118,17 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
     fn scan(&mut self) -> [[bool; ROW]; COL] {
         // A watch leaves the output pins of unwatched keys HIGH.
         for col_pin in &mut self.cols {
-            col_pin.pin.set_low();
+            col_pin.set_low();
         }
         let mut active = [[false; ROW]; COL];
         for (col_pin, active) in self.cols.iter_mut().zip(&mut active) {
             // Let the input pins discharge from the previous output pin.
             cortex_m::asm::delay(64);
-            col_pin.pin.set_high();
+            col_pin.set_high();
             for (row_pin, active) in self.rows.iter().zip(active) {
-                *active = row_pin.pin.is_high();
+                *active = row_pin.is_high();
             }
-            col_pin.pin.set_low();
+            col_pin.set_low();
         }
         active
     }
@@ -145,7 +145,7 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
         // A press on an unwatched output pin, which stays HIGH, raises its input pin.
         for (col, col_pin) in self.cols.iter_mut().enumerate() {
             if watched.is_none_or(|(pos, _)| pos.col as usize != col) {
-                col_pin.pin.set_high();
+                col_pin.set_high();
             }
         }
         let Some((pos, key)) = watched else {
@@ -191,7 +191,7 @@ impl<const ROW: usize, const COL: usize> WatchedMatrixDriver<ROW, COL> for PpiMa
         // The watched output pin is LOW again and the others HIGH, so an input pin that reads HIGH is held by an
         // unwatched key, which hides the watched key's edges. Let it discharge first, as in `scan`.
         cortex_m::asm::delay(64);
-        let masked = self.rows[pos.row as usize].pin.is_high();
+        let masked = self.rows[pos.row as usize].is_high();
         let absent_ticks = Clock::absent_before(key, seen) + count.saturating_sub(Clock::PULSE_START);
         // Only the sleep counts, not the setup before it, so a press debounce never ends early.
         let slept = (woke_at - slept_at).as_millis().min(DEBOUNCE_MS.into()) as u8;
@@ -450,6 +450,11 @@ impl PpiInputPin {
             id,
         }
     }
+
+    /// Read the pin level (also used by generated bootmagic checks).
+    pub fn is_high(&self) -> bool {
+        self.pin.is_high()
+    }
 }
 
 pub struct PpiOutputPin {
@@ -464,5 +469,15 @@ impl PpiOutputPin {
             pin: Output::new(pin, Level::Low, OutputDrive::Standard),
             id,
         }
+    }
+
+    /// Drive the pin HIGH (also used by generated bootmagic checks).
+    pub fn set_high(&mut self) {
+        self.pin.set_high();
+    }
+
+    /// Drive the pin LOW (also used by generated bootmagic checks).
+    pub fn set_low(&mut self) {
+        self.pin.set_low();
     }
 }

@@ -1,10 +1,10 @@
 //! Initialize matrix initialization boilerplate of RMK
 //!
 use quote::{format_ident, quote};
-use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipModel, ChipSeries, MatrixConfig, MatrixType, PpiConfig, UniBodyConfig,
 };
+use rmk_config::resolved::Hardware;
 
 use super::chip::gpio::{
     convert_direct_pins_to_initializers, convert_input_pins_to_initializers,
@@ -260,17 +260,30 @@ pub(crate) fn expand_ppi_matrix_pins(
     }
 }
 
-/// Construct a PPI matrix from `row_pins` and `col_pins`, on RTC2 and the channels `ppi` lists. It debounces in
-/// hardware, so it takes no debouncer.
+/// Construct a PPI matrix from `row_pins` and `col_pins`, on RTC2 and the channels `ppi` lists (or defaults).
 pub(crate) fn expand_ppi_matrix_new(
     rows: proc_macro2::TokenStream,
     cols: proc_macro2::TokenStream,
     row_offset: usize,
     col_offset: usize,
-    ppi: &PpiConfig,
+    ppi: Option<&PpiConfig>,
 ) -> proc_macro2::TokenStream {
-    let ppi_channels = ppi.ppi_channels.iter().map(|id| format_ident!("PPI_CH{id}"));
-    let gpiote_channels = ppi.gpiote_channels.iter().map(|id| format_ident!("GPIOTE_CH{id}"));
+    let default;
+    let ppi = match ppi {
+        Some(ppi) => ppi,
+        None => {
+            default = PpiConfig::default();
+            &default
+        }
+    };
+    let ppi_channels = ppi
+        .ppi_channels
+        .iter()
+        .map(|id| format_ident!("PPI_CH{id}"));
+    let gpiote_channels = ppi
+        .gpiote_channels
+        .iter()
+        .map(|id| format_ident!("GPIOTE_CH{id}"));
     quote! {
         let mut matrix = ::rmk::matrix::watched::WatchedMatrix::<_, #rows, #cols, #row_offset, #col_offset>::new(
             ::rmk::matrix::watched::nrf_ppi::PpiMatrixDriver::new(

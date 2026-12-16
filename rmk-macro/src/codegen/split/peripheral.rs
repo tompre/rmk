@@ -1,17 +1,17 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use rmk_config::SplitConnection;
-use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
     BoardConfig, ChipModel, ChipSeries, InputDeviceConfig, MatrixType, SplitBoardConfig,
     SplitConfig,
 };
+use rmk_config::resolved::Hardware;
+use rmk_config::SplitConnection;
 use syn::ItemMod;
 
 use super::central::expand_serial_init;
 use crate::codegen::chip::bind_interrupt::{
-    CYW43_DMA_CHANNELS, expand_external_flash_interrupt, expand_gpio_interrupts,
-    expand_rp2040_dma_interrupt,
+    expand_external_flash_interrupt, expand_gpio_interrupts, expand_rp2040_dma_interrupt,
+    CYW43_DMA_CHANNELS,
 };
 use crate::codegen::chip::chip_init::expand_chip_init;
 use crate::codegen::chip::comm::expand_usb_init;
@@ -449,7 +449,7 @@ fn expand_split_peripheral(
                 quote!(#col),
                 0,
                 0,
-                &peripheral_config.matrix.ppi.clone().unwrap_or_default(),
+                peripheral_config.matrix.ppi.as_ref(),
             );
             matrix_config.extend(quote! {
                 #bootmagic
