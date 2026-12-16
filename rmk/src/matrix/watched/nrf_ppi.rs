@@ -7,7 +7,7 @@
 
 use core::future::{pending, poll_fn};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use embassy_futures::select::{select_array, select3};
@@ -68,16 +68,23 @@ impl<const ROW: usize, const COL: usize> PpiMatrixDriver<ROW, COL> {
         }
         let pulse = GpioteChannel(gpiote_channels.0.number());
         let sense = GpioteChannel(gpiote_channels.1.number());
-        let mut clock = Clock::new(rtc);
-        let regs = clock.0.regs();
-        let links = Links {
-            start: Ppi::new_one_to_one(ppi_channels.0, event(regs.events_compare(0)), task(pulse.task_set())),
-            edge: Ppi::new_one_to_two(
-                ppi_channels.1,
-                event(sense.event_in()),
-                task(pulse.task_clr()),
-                task(regs.tasks_clear()),
-            ),
+        let clock = Clock::new(rtc);
+        // Safety: this driver owns RTC2 and both GPIOTE channels for `'static`, and each register is an event or task
+        // endpoint of those peripherals.
+        let links = unsafe {
+            Links {
+                start: Ppi::new_one_to_one(
+                    ppi_channels.0,
+                    event(pac::RTC2.events_compare(0)),
+                    task(pulse.task_set()),
+                ),
+                edge: Ppi::new_one_to_two(
+                    ppi_channels.1,
+                    event(sense.event_in()),
+                    task(pulse.task_clr()),
+                    task(pac::RTC2.tasks_clear()),
+                ),
+            }
         };
         // MPSL owns priorities 0 and 1.
         typelevel::RTC2::set_priority(Priority::P3);
@@ -216,8 +223,8 @@ impl Clock {
     /// The CPU writes the compares at a count of 0, and a compare written as the count or the count + 1 may not
     /// fire.
     const MIN_CYCLE_TICKS: u32 = 4;
-    /// Every nRF52840 `async_matrix` build compiles the driver, so a shorter interval is only rejected in
-    /// [`PpiMatrixDriver::new`].
+    /// The interval, raised to the minimum: every nRF52840 `async_matrix` build compiles the driver, so a shorter
+    /// interval is only rejected in [`PpiMatrixDriver::new`].
     const CYCLE_TICKS: u32 = if Self::INTERVAL_TICKS < Self::MIN_CYCLE_TICKS {
         Self::MIN_CYCLE_TICKS
     } else {
@@ -233,6 +240,7 @@ impl Clock {
     const TASK_DELAY_CYCLES: u32 = 62 * 64;
 
     fn new(rtc: Peri<'static, peripherals::RTC2>) -> Self {
+        // Prescaler 0 always fits; `let else` avoids pulling in `core::fmt`.
         let Ok(mut rtc) = Rtc::new(rtc, 0) else { unreachable!() };
         for compare in [
             rtc::Interrupt::Compare0,
@@ -264,6 +272,7 @@ impl Clock {
 }
 
 /// RTC2 stopped at a count of 0.
+#[must_use]
 struct Stopped<'a>(&'a mut Rtc<'static>);
 
 impl<'a> Stopped<'a> {
@@ -291,8 +300,6 @@ impl<'a> Stopped<'a> {
             }
         }
         WOKE.store(false, Ordering::Relaxed);
-        // Volatile writes aren't ordered against the store, so keep it before the interrupt can fire.
-        compiler_fence(Ordering::SeqCst);
         typelevel::RTC2::unpend();
         unsafe { typelevel::RTC2::enable() };
         rtc.enable();
@@ -301,6 +308,7 @@ impl<'a> Stopped<'a> {
 }
 
 /// RTC2 counting. Dropping it stops and clears RTC2, so the next watch writes it at a count of 0.
+#[must_use]
 struct Running<'a>(&'a mut Rtc<'static>);
 
 impl Running<'_> {
@@ -311,10 +319,11 @@ impl Running<'_> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        typelevel::RTC2::disable();
         self.0.disable();
         self.0.clear();
-        self.0.disable_interrupt(rtc::Interrupt::Compare1, true);
-        self.0.disable_interrupt(rtc::Interrupt::Compare2, true);
+        self.0.disable_interrupt(rtc::Interrupt::Compare1, false);
+        self.0.disable_interrupt(rtc::Interrupt::Compare2, false);
     }
 }
 
@@ -326,13 +335,14 @@ struct Links {
 
 impl Links {
     fn enable(&mut self) -> Enabled<'_> {
-        self.start.enable();
         self.edge.enable();
+        self.start.enable();
         Enabled(self)
     }
 }
 
 /// The links while enabled. Dropping it stops the loop at once.
+#[must_use]
 struct Enabled<'a>(&'a mut Links);
 
 impl Drop for Enabled<'_> {
@@ -342,12 +352,13 @@ impl Drop for Enabled<'_> {
     }
 }
 
-/// A PPI endpoint the driver owns. Embassy offers none for RTC2, nor for a GPIOTE channel whose pin it doesn't own.
-fn event(reg: Reg<u32, RW>) -> Event<'static> {
+// PPI endpoints for RTC2 and for GPIOTE channels whose pins remain GPIO. Embassy offers none for either.
+// Safety: the caller must own the peripheral for `'static`, and `reg` must be one of its event or task registers.
+unsafe fn event(reg: Reg<u32, RW>) -> Event<'static> {
     unsafe { Event::new_unchecked(NonNull::new_unchecked(reg.as_ptr())) }
 }
 
-fn task(reg: Reg<u32, W>) -> Task<'static> {
+unsafe fn task(reg: Reg<u32, W>) -> Task<'static> {
     unsafe { Task::new_unchecked(NonNull::new_unchecked(reg.as_ptr())) }
 }
 
@@ -393,6 +404,7 @@ impl GpioteChannel {
 }
 
 /// A GPIOTE channel controlling a pin. Dropping it gives the pin back to GPIO.
+#[must_use]
 struct Assigned<'a>(&'a mut GpioteChannel);
 
 impl Assigned<'_> {
@@ -438,10 +450,6 @@ impl PpiInputPin {
             id,
         }
     }
-
-    pub fn is_high(&self) -> bool {
-        self.pin.is_high()
-    }
 }
 
 pub struct PpiOutputPin {
@@ -456,13 +464,5 @@ impl PpiOutputPin {
             pin: Output::new(pin, Level::Low, OutputDrive::Standard),
             id,
         }
-    }
-
-    pub fn set_high(&mut self) {
-        self.pin.set_high();
-    }
-
-    pub fn set_low(&mut self) {
-        self.pin.set_low();
     }
 }
