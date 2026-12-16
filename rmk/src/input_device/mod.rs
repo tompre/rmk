@@ -89,6 +89,53 @@ macro_rules! run_all {
     }};
 }
 
+/// Spawn each [`Runnable`](crate::core_traits::Runnable) runner into its own embassy task.
+///
+/// `name: Type` moves the local `name` into its task, `name: Type = expr` moves `expr`. A wake then polls only the
+/// runner it is for, where [`run_all!`] polls every runner in the join. Embassy tasks can't be generic, so each
+/// runner's concrete type has to be written out. The runner lives in a `StaticCell` and its task takes it as
+/// `&'static mut`, because a by-value task argument is stored twice in the task's future.
+///
+/// The calling crate must depend on `embassy-executor`. Each runner lives in a `StaticCell`, so running the same
+/// invocation more than once panics in `StaticCell::init`. Runners that can block concurrently on the same
+/// single-waker primitive (such as an `embassy_sync::channel::Channel`) should share a task instead of being
+/// spawned separately.
+///
+/// # Example
+/// ```rust,ignore
+/// let matrix = Matrix::<_, _, _, ROW, COL, true>::new(row_pins, col_pins, DefaultDebouncer::new());
+/// spawn_runners!(
+///     spawner,
+///     matrix: Matrix<Input<'static, Async>, Output<'static>, DefaultDebouncer<ROW, COL>, ROW, COL, true>,
+///     wpm: WpmProcessor = WpmProcessor::new(),
+/// );
+/// ```
+#[macro_export]
+macro_rules! spawn_runners {
+    ($spawner:expr, $($name:ident: $ty:ty $(= $value:expr)?),+ $(,)?) => {{
+        let __rmk_spawner = $spawner;
+        $({
+            // Bind the value outside the inner block so `async fn $name` cannot shadow a local of the same name.
+            let __rmk_runner: $ty = $crate::spawn_runners!(@__value $name $(, $value)?);
+            {
+                #[::embassy_executor::task]
+                async fn $name(runner: &'static mut $ty) {
+                    use $crate::core_traits::Runnable as _;
+                    runner.run().await;
+                }
+                static RUNNER: $crate::static_cell::StaticCell<$ty> = $crate::static_cell::StaticCell::new();
+                __rmk_spawner.spawn($name(RUNNER.init(__rmk_runner)).unwrap());
+            }
+        })+
+    }};
+    (@__value $name:ident) => {
+        $name
+    };
+    (@__value $name:ident, $value:expr) => {
+        $value
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

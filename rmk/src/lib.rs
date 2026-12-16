@@ -91,6 +91,8 @@ pub use rmk_macro as macros;
 // Spells a macro's text as `MacroOp::Char`s: `text!("hi")`.
 pub use rmk_macro::text;
 pub use rmk_types as types;
+#[doc(hidden)]
+pub use static_cell;
 #[cfg(feature = "_ble")]
 pub use trouble_host::prelude::*;
 #[cfg(feature = "storage")]
