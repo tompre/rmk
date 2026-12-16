@@ -73,7 +73,7 @@ matrix_type = "direct_pin"
 matrix_type = "ppi"
 ```
 
-`"ppi"` takes `row_pins` and `col_pins` like `"normal"`, but has requirements of its own; see [Hardware-debounced matrix](../features/matrix#hardware-debounced-matrix-nrf52840).
+`"ppi"` takes `row_pins` and `col_pins` like `"normal"`, with additional nRF52840 requirements; see [Hardware-Debounced Matrix](../features/matrix#hardware-debounced-matrix-nrf52840).
 
 ### Direct Pin Configuration
 

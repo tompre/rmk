@@ -29,12 +29,9 @@ Scan work and executor scheduling add to the period. Nonzero delays round
 up to the time driver's resolution; 125 µs requires a sufficiently fine
 timebase. Smaller gaps trade higher activity for more frequent sampling.
 
-### Hardware-debounced matrix (nRF52840)
+### Hardware-Debounced Matrix (nRF52840)
 
-On the nRF52840, the `ppi` matrix debounces a held key in hardware, with PPI, so the CPU sleeps while it is held
-instead of waking every scan interval. With one held key at a 1 ms interval, a BLE split central drew 105 µA
-instead of 1.48 mA. Two or more held keys are polled every 1 ms, but in daily use a single key covers 93–95 % of
-the time keys are held. It's a matrix type of its own, for col2row matrices with the `async_matrix` feature:
+On the nRF52840, `matrix_type = "ppi"` uses PPI to sample and debounce a single held key in hardware so the CPU can sleep instead of waking every scan interval. When two or more keys are held at once, it falls back to polling every 1 ms. It supports col2row matrices and requires the `async_matrix` feature:
 
 ```toml
 [matrix]
@@ -43,18 +40,15 @@ row_pins = ["P0_02", "P0_03"]
 col_pins = ["P0_04", "P0_05"]
 
 [rmk]
-# One sample per interval. Required: the matrix needs at least 123 µs, and the default is 100 µs.
+# Required: at least 123 µs (the default is 100 µs).
 matrix_scan_interval_us = 1000
 ```
 
-It takes no `debouncer` setting: it always debounces like the default debouncer, and needs a `debounce_time` of
-1–255 ms. It uses RTC2, PPI channels 0 and 1, and GPIOTE channels 0 and 1. Nothing else in RMK uses them, so most
-keyboards need no other setting.
+It always uses default-style debouncing (custom `debouncer` values are rejected) and requires a `debounce_time` of 1–255 ms. By default it uses RTC2, PPI channels 0 and 1, and GPIOTE channels 0 and 1, none of which are used elsewhere in RMK.
 
-#### Advanced: leave channels to other code
+#### Advanced: Choosing PPI and GPIOTE Channels
 
-Only firmware with its own code on these channels, such as a custom radio protocol, needs this. To give the matrix
-other ones, list two of each kind: PPI channels of 0–16 and GPIOTE channels of 0–7.
+If custom firmware code uses the default channels, override them with two PPI channels (0–16) and two GPIOTE channels (0–7):
 
 ```toml
 [matrix.ppi]
@@ -62,7 +56,7 @@ ppi_channels = [5, 9]
 gpiote_channels = [3, 6]
 ```
 
-In a split keyboard each half has its own, in `[split.central.matrix.ppi]` or `[split.peripheral.matrix.ppi]`.
+In a split keyboard, each half configures its own channels under `[split.central.matrix.ppi]` or `[split.peripheral.matrix.ppi]`.
 
 ### Direct Pin Matrix
 
