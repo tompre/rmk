@@ -163,7 +163,7 @@ fn active_report_channel() -> Option<(ConnectionType, &'static crate::channel::R
     crate::channel::report_channel(transport).map(|ch| (transport, ch))
 }
 
-/// Reports generated while no transport is selected are dropped on the floor.
+/// Reports generated while no transport is selected or no writer is subscribed are dropped.
 pub(crate) async fn send_hid_report(report: Report) {
     let Some((transport, ch)) = active_report_channel() else {
         return;
@@ -172,7 +172,13 @@ pub(crate) async fn send_hid_report(report: Report) {
     #[cfg(feature = "_ble")]
     let profile = current_profile();
 
-    let mut send = pin!(ch.send(report));
+    let Ok(publisher) = ch.publisher() else {
+        if ch.immediate_publisher().try_publish(report).is_err() {
+            warn!("Report channel publisher slots exhausted; dropping report");
+        }
+        return;
+    };
+    let mut send = pin!(publisher.publish(report));
     poll_fn(|cx| {
         if active_transport() != Some(transport) {
             return Poll::Ready(());
@@ -191,7 +197,7 @@ pub(crate) async fn send_hid_report(report: Report) {
 /// report still restates every held key because steno reports are absolute.
 pub(crate) fn try_send_hid_report(report: Report) {
     if let Some((_, ch)) = active_report_channel() {
-        let _ = ch.try_send(report);
+        let _ = ch.immediate_publisher().try_publish(report);
     }
 }
 
@@ -298,7 +304,7 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
 
     use embassy_futures::select::{Either, select};
-    use embassy_sync::channel::Channel;
+    use embassy_sync::pubsub::DynSubscriber;
     use embassy_time::{Duration, Timer};
     #[cfg(feature = "_ble")]
     use rmk_types::ble::{BleState, BleStatus};
@@ -334,16 +340,16 @@ mod tests {
         })
     }
 
-    fn assert_all_released(ch: &Channel<crate::RawMutex, Report, { crate::REPORT_CHANNEL_SIZE }>) {
-        assert!(matches!(ch.try_receive(), Ok(Report::KeyboardReport(r))
+    fn assert_all_released(sub: &mut DynSubscriber<'_, Report>) {
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::KeyboardReport(r))
             if r.modifier == 0 && r.reserved == 0 && r.leds == 0 && r.keycodes == [0; 6]));
-        assert!(matches!(ch.try_receive(), Ok(Report::MouseReport(r))
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::MouseReport(r))
             if r.buttons == 0 && r.x == 0 && r.y == 0 && r.wheel == 0 && r.pan == 0));
-        assert!(matches!(ch.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
-        assert!(matches!(ch.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::SystemControlReport(r)) if r.usage_id == 0));
         #[cfg(feature = "steno")]
-        assert!(matches!(ch.try_receive(), Ok(Report::StenoReport(r)) if r.keys == [0; 8]));
-        assert!(ch.try_receive().is_err());
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::StenoReport(r)) if r.keys == [0; 8]));
+        assert!(sub.try_next_message_pure().is_none());
     }
 
     #[test]
@@ -410,8 +416,10 @@ mod tests {
         reset_state();
         set_preferred_connection(ConnectionType::Ble);
         set_ble_state(0, BleState::Connected);
+        let mut sub = crate::channel::BLE_REPORT_CHANNEL.subscriber().unwrap();
         crate::channel::BLE_REPORT_CHANNEL
-            .try_send(pressed_keyboard_report())
+            .immediate_publisher()
+            .try_publish(pressed_keyboard_report())
             .unwrap();
 
         set_ble_state(1, BleState::Connected);
@@ -432,9 +440,7 @@ mod tests {
                 bonded: false
             }
         );
-        assert!(
-            matches!(crate::channel::BLE_REPORT_CHANNEL.try_receive(), Ok(Report::KeyboardReport(r)) if r.modifier == 0x02)
-        );
+        assert!(matches!(sub.try_next_message_pure(), Some(Report::KeyboardReport(r)) if r.modifier == 0x02));
     }
 
     #[cfg(not(feature = "_no_usb"))]
@@ -446,6 +452,7 @@ mod tests {
         reset_state();
         set_usb_state(UsbState::Configured);
         assert_eq!(super::active_transport(), Some(ConnectionType::Usb));
+        let mut sub = USB_REPORT_CHANNEL.dyn_subscriber().unwrap();
 
         for report in [
             pressed_keyboard_report(),
@@ -455,12 +462,12 @@ mod tests {
             }),
             Report::MediaKeyboardReport(usbd_hid::descriptor::MediaKeyboardReport { usage_id: 0xE9 }),
         ] {
-            USB_REPORT_CHANNEL.try_send(report).unwrap();
+            USB_REPORT_CHANNEL.immediate_publisher().try_publish(report).unwrap();
         }
 
         set_usb_state(UsbState::Disabled);
         assert!(super::active_transport().is_none());
-        assert_all_released(&USB_REPORT_CHANNEL);
+        assert_all_released(&mut sub);
     }
 
     #[cfg(not(feature = "_no_usb"))]
@@ -474,10 +481,12 @@ mod tests {
         let _guard = state_test_lock().lock().unwrap();
         reset_state();
         set_usb_state(UsbState::Configured);
+        let mut sub = USB_REPORT_CHANNEL.dyn_subscriber().unwrap();
 
         for _ in 0..crate::REPORT_CHANNEL_SIZE {
             USB_REPORT_CHANNEL
-                .try_send(pressed_keyboard_report())
+                .immediate_publisher()
+                .try_publish(pressed_keyboard_report())
                 .expect("channel should have capacity while filling");
         }
 
@@ -489,7 +498,7 @@ mod tests {
             },
         ));
 
-        assert_all_released(&USB_REPORT_CHANNEL);
+        assert_all_released(&mut sub);
     }
 
     /// Switching between two connected profiles keeps BLE active, so the profile must cancel the send too.
@@ -505,10 +514,12 @@ mod tests {
         reset_state();
         set_ble_state(0, BleState::Connected);
         set_ble_state(1, BleState::Connected);
+        let mut sub = BLE_REPORT_CHANNEL.subscriber().unwrap();
 
         for _ in 0..crate::REPORT_CHANNEL_SIZE {
             BLE_REPORT_CHANNEL
-                .try_send(pressed_keyboard_report())
+                .immediate_publisher()
+                .try_publish(pressed_keyboard_report())
                 .expect("channel should have capacity while filling");
         }
 
@@ -519,7 +530,7 @@ mod tests {
             BLE_REPORT_CHANNEL.clear();
         }));
 
-        assert!(BLE_REPORT_CHANNEL.try_receive().is_err());
+        assert!(sub.try_next_message_pure().is_none());
     }
 
     #[cfg(all(not(feature = "_no_usb"), feature = "_ble"))]
@@ -532,14 +543,16 @@ mod tests {
         set_preferred_connection(ConnectionType::Usb);
         set_ble_state(0, BleState::Connected);
         assert_eq!(super::active_transport(), Some(ConnectionType::Ble));
+        let mut sub = BLE_REPORT_CHANNEL.dyn_subscriber().unwrap();
 
         BLE_REPORT_CHANNEL
-            .try_send(pressed_keyboard_report())
+            .immediate_publisher()
+            .try_publish(pressed_keyboard_report())
             .expect("BLE report channel should have capacity for sentinel");
 
         set_usb_state(UsbState::Configured);
         assert_eq!(super::active_transport(), Some(ConnectionType::Usb));
-        assert_all_released(&BLE_REPORT_CHANNEL);
+        assert_all_released(&mut sub);
     }
 
     #[cfg(not(feature = "_no_usb"))]
@@ -553,10 +566,12 @@ mod tests {
         let _guard = state_test_lock().lock().unwrap();
         reset_state();
         set_usb_state(UsbState::Configured);
+        let mut sub = USB_REPORT_CHANNEL.subscriber().unwrap();
 
         for _ in 0..crate::REPORT_CHANNEL_SIZE {
             USB_REPORT_CHANNEL
-                .try_send(Report::KeyboardReport(KeyboardReport::default()))
+                .immediate_publisher()
+                .try_publish(Report::KeyboardReport(KeyboardReport::default()))
                 .expect("channel should have capacity while filling");
         }
 
@@ -564,10 +579,110 @@ mod tests {
             send_hid_report(Report::KeyboardReport(KeyboardReport::default())),
             async {
                 Timer::after(Duration::from_millis(1)).await;
-                let _ = USB_REPORT_CHANNEL.try_receive();
+                let _ = sub.try_next_message_pure();
             },
         ));
 
         assert_eq!(USB_REPORT_CHANNEL.len(), crate::REPORT_CHANNEL_SIZE);
+    }
+
+    #[cfg(not(feature = "_no_usb"))]
+    #[test]
+    fn concurrent_blocked_sends_keep_distinct_wakers_without_spinning() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        use super::send_hid_report;
+        use crate::channel::USB_REPORT_CHANNEL;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _guard = state_test_lock().lock().unwrap();
+        reset_state();
+        set_usb_state(UsbState::Configured);
+        let mut sub = USB_REPORT_CHANNEL.subscriber().unwrap();
+
+        for _ in 0..crate::REPORT_CHANNEL_SIZE {
+            USB_REPORT_CHANNEL
+                .immediate_publisher()
+                .try_publish(pressed_keyboard_report())
+                .unwrap();
+        }
+
+        let wakes_a = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let wakes_b = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker_a = Waker::from(Arc::clone(&wakes_a));
+        let waker_b = Waker::from(Arc::clone(&wakes_b));
+        let mut cx_a = Context::from_waker(&waker_a);
+        let mut cx_b = Context::from_waker(&waker_b);
+
+        let mut send_a = pin!(send_hid_report(pressed_keyboard_report()));
+        let mut send_b = pin!(send_hid_report(pressed_keyboard_report()));
+
+        assert!(send_a.as_mut().poll(&mut cx_a).is_pending());
+        assert!(send_b.as_mut().poll(&mut cx_b).is_pending());
+        // Registering the second sender must not wake the first.
+        assert_eq!(wakes_a.0.load(Ordering::Relaxed), 0);
+        assert_eq!(wakes_b.0.load(Ordering::Relaxed), 0);
+
+        // Draining one slot wakes blocked senders so they can make progress.
+        assert!(sub.try_next_message_pure().is_some());
+        assert_eq!(wakes_a.0.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes_b.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(send_a.as_mut().poll(&mut cx_a), Poll::Ready(())));
+    }
+
+    #[cfg(not(feature = "_no_usb"))]
+    #[test]
+    fn exhausted_publisher_slots_drop_incoming_report_without_evicting_queued() {
+        use super::send_hid_report;
+        use crate::channel::{REPORT_CHANNEL_PUBS, USB_REPORT_CHANNEL};
+
+        let _guard = state_test_lock().lock().unwrap();
+        reset_state();
+        set_usb_state(UsbState::Configured);
+        let mut sub = USB_REPORT_CHANNEL.subscriber().unwrap();
+
+        for i in 0..crate::REPORT_CHANNEL_SIZE {
+            USB_REPORT_CHANNEL
+                .immediate_publisher()
+                .try_publish(Report::KeyboardReport(KeyboardReport {
+                    modifier: i as u8,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+
+        // Hold every publisher slot so the next send hits the exhaustion fallback.
+        let _publishers: Vec<_> = (0..REPORT_CHANNEL_PUBS)
+            .map(|_| USB_REPORT_CHANNEL.publisher().unwrap())
+            .collect();
+
+        block_on(send_hid_report(Report::KeyboardReport(KeyboardReport {
+            modifier: 0xFF,
+            ..Default::default()
+        })));
+
+        // Every queued report must remain intact in FIFO order and the incoming 0xFF report dropped.
+        assert_eq!(USB_REPORT_CHANNEL.len(), crate::REPORT_CHANNEL_SIZE);
+        for i in 0..crate::REPORT_CHANNEL_SIZE {
+            assert!(matches!(
+                sub.try_next_message_pure(),
+                Some(Report::KeyboardReport(r)) if r.modifier == i as u8
+            ));
+        }
+        assert!(sub.try_next_message_pure().is_none());
     }
 }

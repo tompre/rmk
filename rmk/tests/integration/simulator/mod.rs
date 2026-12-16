@@ -386,8 +386,9 @@ impl SimKeyboard {
         // None of these ever return; the timeline does, and dropping them is how
         // a run ends. One resolving first means a task died or, for the session,
         // that a framing guard rejected the stream.
+        let mut reports = REPORT_CHANNEL.dyn_subscriber().expect("free report subscriber slot");
         let background = select4(keyboard.run(), flash, profiles, session);
-        match select(background, run_steps(steps, &to_device, &from_device)).await {
+        match select(background, run_steps(steps, &mut reports, &to_device, &from_device)).await {
             Either::First(_) => panic!("a background task ended before the scripted steps finished"),
             Either::Second(()) => {}
         }
@@ -408,7 +409,12 @@ impl SimKeyboard {
 
 /// Play `steps` in order, asserting as it goes. `to_device`/`from_device` are
 /// the host end of the link the caller's session runs on.
-async fn run_steps(steps: Vec<SimStep>, to_device: &Link, from_device: &Link) {
+async fn run_steps(
+    steps: Vec<SimStep>,
+    reports: &mut rmk::channel::pubsub::DynSubscriber<'_, Report>,
+    to_device: &Link,
+    from_device: &Link,
+) {
     let sender = KeyboardEvent::publisher_async().expect("free publisher slot for the scenario driver");
     let mut pressed_inputs = Vec::<KeyboardEventSource>::new();
     // Codegen queues one step per `expect` entry, in order, so the nth
@@ -443,7 +449,7 @@ async fn run_steps(steps: Vec<SimStep>, to_device: &Link, from_device: &Link) {
                     "{at}: no HID report within {TIMEOUT_SECS}s, expected {}",
                     summary(&expected)
                 );
-                let actual = with_timeout(REPORT_CHANNEL.receive(), &waiting).await;
+                let actual = with_timeout(reports.next_message_pure(), &waiting).await;
                 if !same_report(&expected, &actual) {
                     panic!(
                         "{at}: HID report mismatch\n  expected {}\n    actual {}",
@@ -455,7 +461,7 @@ async fn run_steps(steps: Vec<SimStep>, to_device: &Link, from_device: &Link) {
             SimStep::ExpectNoReport(duration) => {
                 let at = format!("expect[{expects}]");
                 expects += 1;
-                if let Either::Second(report) = select(Timer::after(duration), REPORT_CHANNEL.receive()).await {
+                if let Either::Second(report) = select(Timer::after(duration), reports.next_message_pure()).await {
                     panic!("{at}: unexpected HID report {}", summary(&report));
                 }
             }
@@ -547,7 +553,7 @@ async fn run_steps(steps: Vec<SimStep>, to_device: &Link, from_device: &Link) {
     // The queue becomes empty when the keyboard receives the final event; allow
     // that in-flight processing to finish before checking state.
     Timer::after(Duration::from_millis(1)).await;
-    if let Ok(report) = REPORT_CHANNEL.try_receive() {
+    if let Some(report) = reports.try_next_message_pure() {
         panic!(
             "unexpected trailing HID report after the final step: {} — add it to `expect`",
             summary(&report)

@@ -1529,6 +1529,7 @@ mod tests {
         block_on(async {
             crate::state::set_usb_state(UsbState::Configured);
             USB_REPORT_CHANNEL.clear();
+            let mut reports = USB_REPORT_CHANNEL.subscriber().unwrap();
             let mut behavior = BehaviorConfig::default();
             let positional: PositionalConfig<1, 1> = PositionalConfig::default();
             let mut data: KeymapData<1, 1, 1, 0> = KeymapData::new([[[KeyAction::No]]]);
@@ -1556,12 +1557,12 @@ mod tests {
 
             // 6 / 4 scrolls one step and keeps 2 for the next event: 2 + 6 = 8, two steps.
             processor.on_pointing_event(scroll(0, 6)).await;
-            assert_eq!(mouse(USB_REPORT_CHANNEL.try_receive().unwrap()), (0, 0, -1, 0));
+            assert_eq!(mouse(reports.try_next_message_pure().unwrap()), (0, 0, -1, 0));
             processor.on_pointing_event(scroll(6, 6)).await;
-            assert_eq!(mouse(USB_REPORT_CHANNEL.try_receive().unwrap()), (0, 0, -2, 1));
+            assert_eq!(mouse(reports.try_next_message_pure().unwrap()), (0, 0, -2, 1));
             // Less than a step sends nothing.
             processor.on_pointing_event(scroll(0, 1)).await;
-            assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+            assert!(reports.try_next_message_pure().is_none());
 
             // Inverting i16::MIN saturates instead of overflowing.
             let mut inverted = PointingProcessor::new(
@@ -1579,15 +1580,19 @@ mod tests {
                 },
             );
             inverted.on_pointing_event(scroll(i16::MIN, 0)).await;
-            assert_eq!(mouse(USB_REPORT_CHANNEL.try_receive().unwrap()), (0, 0, 0, i16::MAX));
+            assert_eq!(mouse(reports.try_next_message_pure().unwrap()), (0, 0, 0, i16::MAX));
         });
     }
 
     // === Integration tests for PointingProcessor ===
 
     #[cfg(not(feature = "_no_usb"))]
-    async fn expect_keyboard_report(modifier: u8, keys: &[HidKeyCode]) {
-        let Report::KeyboardReport(report) = crate::channel::USB_REPORT_CHANNEL.receive().await else {
+    async fn expect_keyboard_report(
+        reports: &mut crate::channel::pubsub::DynSubscriber<'_, Report>,
+        modifier: u8,
+        keys: &[HidKeyCode],
+    ) {
+        let Report::KeyboardReport(report) = reports.next_message_pure().await else {
             panic!("expected a keyboard report");
         };
         assert_eq!(report.modifier, modifier);
@@ -1617,6 +1622,7 @@ mod tests {
         block_on(async {
             crate::state::set_usb_state(UsbState::Configured);
             USB_REPORT_CHANNEL.clear();
+            let mut reports = USB_REPORT_CHANNEL.dyn_subscriber().unwrap();
             let mut behavior = BehaviorConfig::default();
             let positional: PositionalConfig<1, 3> = PositionalConfig::default();
             let mut data: KeymapData<1, 3, 1, 0> =
@@ -1648,22 +1654,22 @@ mod tests {
             select(
                 async {
                     publish_event_async(KeyboardEvent::key(0, 0, true)).await;
-                    expect_keyboard_report(2, &[]).await;
+                    expect_keyboard_report(&mut reports, 2, &[]).await;
                     publish_event_async(KeyboardEvent::key(0, 1, true)).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A]).await;
 
                     pointing.on_pointing_event(motion).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A, HidKeyCode::Right]).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A]).await;
 
                     // Releasing the caret's arrow must not release the physical arrow.
                     publish_event_async(KeyboardEvent::key(0, 2, true)).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A, HidKeyCode::Right]).await;
                     pointing.on_pointing_event(motion).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A, HidKeyCode::Right]).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A, HidKeyCode::Right]).await;
                     publish_event_async(KeyboardEvent::key(0, 2, false)).await;
-                    expect_keyboard_report(2, &[HidKeyCode::A]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A]).await;
 
                     // A modifier released during a tap takes effect before the tap ends.
                     join(pointing.on_pointing_event(motion), async {
@@ -1671,12 +1677,12 @@ mod tests {
                         publish_event_async(KeyboardEvent::key(0, 0, false)).await;
                     })
                     .await;
-                    expect_keyboard_report(2, &[HidKeyCode::A, HidKeyCode::Right]).await;
-                    expect_keyboard_report(0, &[HidKeyCode::A, HidKeyCode::Right]).await;
-                    expect_keyboard_report(0, &[HidKeyCode::A]).await;
+                    expect_keyboard_report(&mut reports, 2, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 0, &[HidKeyCode::A, HidKeyCode::Right]).await;
+                    expect_keyboard_report(&mut reports, 0, &[HidKeyCode::A]).await;
                     publish_event_async(KeyboardEvent::key(0, 1, false)).await;
-                    expect_keyboard_report(0, &[]).await;
-                    assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+                    expect_keyboard_report(&mut reports, 0, &[]).await;
+                    assert!(reports.try_next_message_pure().is_none());
                 },
                 keyboard.run(),
             )

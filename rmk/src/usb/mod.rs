@@ -96,8 +96,9 @@ pub(crate) struct UsbKeyboardWriter<'a, 'd, D: Driver<'d>> {
 
 impl<'d, D: Driver<'d>> UsbKeyboardWriter<'_, 'd, D> {
     pub(crate) async fn run_writer(&mut self) -> ! {
+        let mut reports = USB_REPORT_CHANNEL.subscriber().unwrap();
         loop {
-            let report = USB_REPORT_CHANNEL.receive().await;
+            let report = reports.next_message_pure().await;
 
             match current_usb_state() {
                 UsbState::Configured => (),

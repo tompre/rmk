@@ -3,7 +3,9 @@
 #[cfg(feature = "_ble")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "_ble")]
 use embassy_sync::channel::Channel;
+use embassy_sync::pubsub::PubSubChannel;
 #[cfg(feature = "_ble")]
 use embassy_sync::signal::Signal;
 pub use embassy_sync::{blocking_mutex, channel, pubsub, zerocopy_channel};
@@ -17,7 +19,24 @@ use crate::hid::StenoReport;
 use crate::hid::{KeyboardReport, MouseReport, Report};
 use crate::{REPORT_CHANNEL_SIZE, RawMutex};
 
-pub(crate) type ReportChannel = Channel<RawMutex, Report, REPORT_CHANNEL_SIZE>;
+// TODO(PR): discuss keeping `PubSubChannel` unconditionally vs. routing through `#[event]`
+// (and whether `storage::FLASH_CHANNEL` needs the same treatment). `PubSubChannel` gives each
+// blocked publisher its own waker, avoiding spin-wakes when `Keyboard` and pointing/joystick
+// processors run in separate tasks.
+pub(crate) const REPORT_CHANNEL_SUBS: usize = 1;
+pub(crate) const REPORT_CHANNEL_PUBS: usize = 4;
+
+pub(crate) type ReportChannel =
+    PubSubChannel<RawMutex, Report, REPORT_CHANNEL_SIZE, REPORT_CHANNEL_SUBS, REPORT_CHANNEL_PUBS>;
+#[cfg(feature = "_ble")]
+pub(crate) type ReportSubscriber = embassy_sync::pubsub::Subscriber<
+    'static,
+    RawMutex,
+    Report,
+    REPORT_CHANNEL_SIZE,
+    REPORT_CHANNEL_SUBS,
+    REPORT_CHANNEL_PUBS,
+>;
 
 /// Signal for LED indicator, used in BLE keyboards only since BLE receiving is not async
 #[cfg(feature = "_ble")]
@@ -26,11 +45,11 @@ pub(crate) static LED_SIGNAL: Signal<RawMutex, LedIndicator> = Signal::new();
 /// Drained by the USB HID writer task. Routed through `crate::state::send_hid_report`
 /// from the keyboard task and ad-hoc producers (e.g. steno chord output).
 #[cfg(not(feature = "_no_usb"))]
-pub static USB_REPORT_CHANNEL: ReportChannel = Channel::new();
+pub static USB_REPORT_CHANNEL: ReportChannel = PubSubChannel::new();
 
 /// Drained by the BLE HID writer task. Routed through `crate::state::send_hid_report`.
 #[cfg(feature = "_ble")]
-pub static BLE_REPORT_CHANNEL: ReportChannel = Channel::new();
+pub static BLE_REPORT_CHANNEL: ReportChannel = PubSubChannel::new();
 
 pub(crate) fn report_channel(transport: ConnectionType) -> Option<&'static ReportChannel> {
     match transport {
@@ -49,6 +68,7 @@ pub(crate) fn report_channel(transport: ConnectionType) -> Option<&'static Repor
 pub(crate) fn clear_and_release_report_channel(transport: ConnectionType) {
     if let Some(ch) = report_channel(transport) {
         ch.clear();
+        let publisher = ch.immediate_publisher();
         for report in [
             Report::KeyboardReport(KeyboardReport::default()),
             Report::MouseReport(MouseReport::default()),
@@ -57,7 +77,7 @@ pub(crate) fn clear_and_release_report_channel(transport: ConnectionType) {
             #[cfg(feature = "steno")]
             Report::StenoReport(StenoReport::default()),
         ] {
-            let _ = ch.try_send(report);
+            let _ = publisher.try_publish(report);
         }
     }
 }

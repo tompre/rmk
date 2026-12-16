@@ -335,11 +335,12 @@ fn direct_keycodes_use_normal_oneshot_and_consumer_execution() {
         let mut keyboard = create_test_keyboard();
         crate::state::set_usb_state(UsbState::Configured);
         USB_REPORT_CHANNEL.clear();
+        let mut reports = USB_REPORT_CHANNEL.subscriber().unwrap();
         keyboard.osm_state = OneShotState::Single(ModifierCombination::new().with_left_shift(true));
         keyboard
             .process_inner(KeyboardEvent::keycode(HidKeyCode::Right, true))
             .await;
-        let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+        let Report::KeyboardReport(report) = reports.try_next_message_pure().unwrap() else {
             panic!()
         };
         assert_eq!(report.modifier, 2);
@@ -348,7 +349,7 @@ fn direct_keycodes_use_normal_oneshot_and_consumer_execution() {
         keyboard
             .process_inner(KeyboardEvent::keycode(HidKeyCode::Right, false))
             .await;
-        let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+        let Report::KeyboardReport(report) = reports.try_next_message_pure().unwrap() else {
             panic!()
         };
         assert_eq!(report.modifier, 0);
@@ -357,14 +358,14 @@ fn direct_keycodes_use_normal_oneshot_and_consumer_execution() {
         keyboard
             .process_inner(KeyboardEvent::keycode(HidKeyCode::AudioVolUp, true))
             .await;
-        let Report::MediaKeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+        let Report::MediaKeyboardReport(report) = reports.try_next_message_pure().unwrap() else {
             panic!()
         };
         assert_eq!({ report.usage_id }, u16::from(ConsumerKey::VolumeIncrement));
         keyboard
             .process_inner(KeyboardEvent::keycode(HidKeyCode::AudioVolUp, false))
             .await;
-        let Report::MediaKeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+        let Report::MediaKeyboardReport(report) = reports.try_next_message_pure().unwrap() else {
             panic!()
         };
         assert_eq!({ report.usage_id }, 0);

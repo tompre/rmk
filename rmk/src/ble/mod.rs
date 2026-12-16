@@ -10,6 +10,7 @@ use embassy_futures::join::{join, join5};
 use embassy_futures::select::{Either, Either3, select, select_slice, select3};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::LinearMap;
 use rmk_types::ble::BleState;
@@ -31,7 +32,7 @@ pub use crate::ble_stack::{CentralCmds, ExtAdvCmds};
 use crate::ble_stack::{array_from_fn, ble_task, rng, update_ble_phy, update_conn_params};
 #[cfg(feature = "dongle")]
 use crate::channel::DONGLE_PROFILE;
-use crate::channel::{BLE_PROFILE_CHANNEL, BLE_REPORT_CHANNEL, LED_SIGNAL};
+use crate::channel::{BLE_PROFILE_CHANNEL, BLE_REPORT_CHANNEL, LED_SIGNAL, ReportSubscriber};
 use crate::config::{BleBatteryConfig, DeviceConfig, RmkConfig};
 use crate::core_traits::Runnable;
 use crate::event::SubscribableEvent;
@@ -331,6 +332,9 @@ async fn run_ble_keyboard<
     let accepted_connections: Channel<NoopRawMutex, (GattConnection<'_, '_, DefaultPacketPool>, u8), 1> =
         Channel::new();
     let completed: Channel<NoopRawMutex, u8, NUM_HOST_LINKS> = Channel::new();
+    // One subscriber spans the whole BLE runtime so profile switches never drop reports
+    // on zero subscribers or let a stalled link pin the queue for the new profile.
+    let reports = &Mutex::<NoopRawMutex, _>::new(BLE_REPORT_CHANNEL.subscriber().unwrap());
     let mut workers = array_from_fn::<_, NUM_HOST_LINKS>(|_| async {
         loop {
             let (conn, profile_id) = accepted_connections.receive().await;
@@ -341,6 +345,7 @@ async fn run_ble_keyboard<
                 profile_id,
                 &profile_manager,
                 battery_config,
+                reports,
                 #[cfg(feature = "host")]
                 host_service,
             );
@@ -616,6 +621,7 @@ async fn set_conn_params(
 }
 
 /// Serve one host connection until its GATT Disconnected event.
+#[allow(clippy::too_many_arguments)]
 async fn serve_keyboard_connection<
     C: Controller
         + ControllerCmdAsync<LeSetPhy>
@@ -628,6 +634,7 @@ async fn serve_keyboard_connection<
     profile_id: u8,
     profile_manager: &ProfileManager<TOTAL_BLE_PROFILES>,
     battery_config: &BleBatteryConfig,
+    reports: &Mutex<NoopRawMutex, ReportSubscriber>,
     #[cfg(feature = "host")] host_service: Option<&crate::host::HostService<'_>>,
 ) {
     let hid = &HidConnection {
@@ -667,7 +674,11 @@ async fn serve_keyboard_connection<
             LED_SIGNAL.signal(hid.leds.get());
             // One wait spans every report of this selection, so a report costs no subscriber.
             let mut deselected = pin!(wait_for_connection_status(|s| s.selected != profile_id));
-            while let Either::Second(report) = select(deselected.as_mut(), BLE_REPORT_CHANNEL.receive()).await {
+            while let Either::Second(report) = select(deselected.as_mut(), async {
+                reports.lock().await.next_message_pure().await
+            })
+            .await
+            {
                 if let Err(e) = hid.write_report(&report).await {
                     error!("Failed to send report: {:?}", e);
                 }
