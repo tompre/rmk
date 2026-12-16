@@ -44,6 +44,9 @@ _      _      _
 [ble]
 enabled = true
 
+[rmk]
+use_tasks = true
+
 [light]
 # All light pins are high-active by default, uncomment if you want it to be low-active
 capslock.pin = "P0_00"

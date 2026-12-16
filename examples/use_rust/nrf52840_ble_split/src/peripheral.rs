@@ -20,15 +20,13 @@ use panic_probe as _;
 use rmk::ble::{SDC_PACKET_SIZE, SDC_RX_BUFFERS, SDC_TX_BUFFERS};
 use rmk::config::StorageConfig;
 use rmk::debounce::default_debouncer::DefaultDebouncer;
-use rmk::futures::future::join3;
 use rmk::input_device::adc::{AnalogEventType, NrfAdc};
 use rmk::input_device::battery::BatteryProcessor;
-use rmk::input_device::rotary_encoder::RotaryEncoder;
+use rmk::input_device::rotary_encoder::{ResolutionPhase, RotaryEncoder};
 use rmk::matrix::Matrix;
-use rmk::run_all;
 use rmk::split::peripheral::run_rmk_split_peripheral;
-use rmk::storage::new_storage_without_keymap;
-use rmk::watchdog::Nrf52Watchdog;
+use rmk::storage::{Storage, new_storage_without_keymap};
+use rmk::watchdog::{Nrf52Watchdog, WatchdogRunner};
 use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
@@ -147,35 +145,39 @@ async fn main(spawner: Spawner) {
         ..Default::default()
     };
     let flash = Flash::take(mpsl, p.NVMC);
-    let mut storage = new_storage_without_keymap(flash, storage_config).await;
+    let storage = new_storage_without_keymap(flash, storage_config).await;
 
     // Initialize the peripheral matrix
     let debouncer = DefaultDebouncer::new();
-    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, debouncer);
-    // let mut matrix = rmk::matrix::TestMatrix::<4, 7>::new();
+    let matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, debouncer);
 
     let pin_a = Input::new_async(p.P1_06, Irqs, embassy_nrf::gpio::Pull::None);
     let pin_b = Input::new_async(p.P1_04, Irqs, embassy_nrf::gpio::Pull::None);
-    let mut encoder = RotaryEncoder::with_resolution(pin_a, pin_b, 4, true, 1);
+    let encoder = RotaryEncoder::with_resolution(pin_a, pin_b, 4, true, 1);
 
     // Battery monitoring for peripheral
     // 1. Initialize ADC device:
-    let mut adc_device = NrfAdc::new(
+    let adc_device = NrfAdc::new(
         saadc,
         [AnalogEventType::Battery],
         [0],
         embassy_time::Duration::from_secs(12),
         None,
     );
-    let mut battery_processor = const { BatteryProcessor::new(2000, 2806) };
+    let battery_processor = const { BatteryProcessor::new(2000, 2806) };
 
-    let mut watchdog_runner = Nrf52Watchdog::default_runner(p.WDT);
+    // Spawn every runner but the split link into its own task
+    rmk::spawn_runners!(
+        spawner,
+        matrix: Matrix<Input<'static, Async>, Output<'static>, DefaultDebouncer<4, 7>, 4, 7, true>,
+        encoder: RotaryEncoder<Input<'static, Async>, Input<'static, Async>, ResolutionPhase>,
+        adc_device: NrfAdc<'static, 1, 1>,
+        storage: Storage<Flash<'static>>,
+        battery_processor: BatteryProcessor,
+        watchdog: WatchdogRunner<Nrf52Watchdog> = Nrf52Watchdog::default_runner(p.WDT),
+    );
 
-    // Start
-    join3(
-        run_all!(matrix, encoder, adc_device, storage, watchdog_runner),
-        run_all!(battery_processor),
-        run_rmk_split_peripheral(0, sdc, ble_addr()),
-    )
-    .await;
+    // The split link runs here instead of in its own task: its future is the largest, so it shares `main`'s RAM with
+    // the init code above, and it can borrow the controller's locals, whose types would be long to name.
+    run_rmk_split_peripheral(0, sdc, ble_addr()).await;
 }

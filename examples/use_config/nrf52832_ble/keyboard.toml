@@ -64,3 +64,6 @@ _  _      _
 
 [ble]
 enabled = true
+
+[rmk]
+use_tasks = true

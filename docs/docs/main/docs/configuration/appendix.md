@@ -420,6 +420,8 @@ dongle_pairing_window_secs = 30
 # Maximum number of [[behavior.auto_mouse_layer]] entries.
 # Auto-derived from the number of configured entries when unset
 # max_auto_mouse_layers = 2
+# Spawn each runner in its own embassy task instead of joining them in main (nRF52 only)
+# use_tasks = false
 
 # Event channel configuration.
 # Tune the pub/sub channel of a single event type with [event.<name>], where

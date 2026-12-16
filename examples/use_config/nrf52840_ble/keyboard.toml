@@ -158,6 +158,7 @@ forks = [
 [rmk]
 max_combos = 128
 max_forks = 16
+use_tasks = true
 
 # IGNORE/DONT-INCLUDE THIS SECTION Unless you're using custom nRF52840 based board (Eg not a nice!nano)
 [chip.nrf52840]

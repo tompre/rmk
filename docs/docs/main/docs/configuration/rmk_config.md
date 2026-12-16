@@ -43,6 +43,8 @@ max_auto_mouse_layers = 2
 # rynk_buffer_size = 488
 # Length of one dongle pairing window in seconds (dongle builds only)
 # dongle_pairing_window_secs = 30
+# Spawn each runner in its own embassy task instead of joining them in main (nRF52 only)
+# use_tasks = false
 ```
 
 ## Parameter Details
@@ -98,3 +100,10 @@ These tune the [Rynk](../features/rynk) protocol and rarely need changing.
 ### Auto Mouse Layer Configuration
 
 - `max_auto_mouse_layers`: Maximum number of `[[behavior.auto_mouse_layer]]` entries. Auto-derived from your config if unset; set explicitly to override (e.g. when using the Rust API without `keyboard.toml`).
+
+### Task Scheduling
+
+- `use_tasks`: Spawn runners in separate embassy tasks instead of joining them all in `main`. Default value is `false`. Currently supported on nRF52 chips only (setting `true` on other chips produces a configuration error).
+  - The host BLE/USB link (or split link on a peripheral) stays in `main` so its future overlaps with startup initialization RAM. When both USB and BLE are enabled, BLE stays in `main` and USB runs in its own task; on a split peripheral, USB (`usb_log`/DFU) also spawns into its own task unless `#[Override(usb)]` is used.
+  - These runners still run in `main`'s join: direct-pin matrices, storage without BLE or with `dfu_nrf`, central USB with DFU or any USB with `#[Override(usb)]`, `auto_mouse_layer`, built-in input devices/processors, light/display/DFU runners, and `#[register_processor]` functions with an omitted return type.
+  - Custom `#[register_processor]` functions that declare a return type must return a concrete `'static` type (write `'_` for owned peripherals — the macro rewrites it to `'static`). If you use `#[Override(entry)]`, your custom entry controls spawning and joining, while `keymap` (and `host_service`, when Vial or Rynk is enabled) are provided as `'static` references.

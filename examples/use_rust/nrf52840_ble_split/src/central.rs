@@ -17,6 +17,7 @@ use embassy_nrf::saadc::{self, AnyInput, Input as _, Saadc};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_nrf::{Peri, bind_interrupts, rng, usb};
+use keymap::{COL, NUM_ENCODER, NUM_LAYER, ROW};
 use nrf_mpsl::Flash;
 use nrf_sdc::mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::{self as sdc, mpsl};
@@ -25,21 +26,25 @@ use rmk::ble::{BleTransport, SDC_PACKET_SIZE, SDC_RX_BUFFERS, SDC_TX_BUFFERS};
 use rmk::config::{
     BehaviorConfig, BleBatteryConfig, DeviceConfig, PositionalConfig, RmkConfig, StorageConfig, VialConfig,
 };
+use rmk::core_traits::Runnable;
 use rmk::debounce::default_debouncer::DefaultDebouncer;
 use rmk::event::*;
 use rmk::host::HostService;
 use rmk::input_device::adc::{AnalogEventType, NrfAdc};
-use rmk::input_device::battery::BatteryProcessor;
-use rmk::input_device::rotary_encoder::RotaryEncoder;
+use rmk::input_device::battery::{BatteryProcessor, ChargingStateReader};
+use rmk::input_device::rotary_encoder::{ResolutionPhase, RotaryEncoder};
 use rmk::keyboard::Keyboard;
+use rmk::keymap::KeyMap;
+use rmk::macros::processor;
 use rmk::matrix::Matrix;
 use rmk::processor::builtin::led_indicator::KeyboardIndicatorProcessor;
 use rmk::processor::builtin::wpm::WpmProcessor;
 use rmk::split::PeripheralMatrixConfig;
+use rmk::storage::Storage;
 use rmk::usb::UsbTransport;
-use rmk::watchdog::Nrf52Watchdog;
-use rmk::{KeymapData, initialize_keymap_and_storage, run_all};
-use static_cell::StaticCell;
+use rmk::watchdog::{Nrf52Watchdog, WatchdogRunner};
+use rmk::{KeymapData, initialize_keymap_and_storage};
+use static_cell::{ConstStaticCell, StaticCell};
 use vial::{VIAL_KEYBOARD_DEF, VIAL_KEYBOARD_ID};
 
 bind_interrupts!(struct Irqs {
@@ -62,6 +67,24 @@ bind_interrupts!(struct Irqs {
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
     mpsl.run().await
+}
+
+// Peripheral battery monitor controller
+// This controller subscribes to PeripheralBatteryEvent events
+// and logs the battery level of each peripheral
+#[processor(subscribe = [PeripheralBatteryEvent, BatteryStatusEvent, LayerChangeEvent])]
+struct PeripheralBatteryMonitor {}
+
+impl PeripheralBatteryMonitor {
+    async fn on_peripheral_battery_event(&mut self, event: PeripheralBatteryEvent) {
+        info!("Peripheral {} battery status: {:?}", event.id, event);
+    }
+    async fn on_battery_status_event(&mut self, event: BatteryStatusEvent) {
+        info!("Central battery status: {:?}", event);
+    }
+    async fn on_layer_change_event(&mut self, event: LayerChangeEvent) {
+        info!("Layer changed to: {}", event.0);
+    }
 }
 
 fn build_sdc<'d, const N: usize>(
@@ -192,45 +215,50 @@ async fn main(spawner: Spawner) {
         storage_config,
     };
 
-    // Initialze keyboard stuffs
-    // Initialize the storage and keymap
-    let mut keymap_data = KeymapData::new_with_encoder(keymap::get_default_keymap(), keymap::get_default_encoder_map());
+    // Initialize the storage and keymap.
+    // The keymap is borrowed by runners in other tasks, so it and the data it borrows live in statics.
+    static KEYMAP_DATA: ConstStaticCell<KeymapData<ROW, COL, NUM_LAYER, NUM_ENCODER>> = ConstStaticCell::new(
+        KeymapData::new_with_encoder(keymap::get_default_keymap(), keymap::get_default_encoder_map()),
+    );
+    static BEHAVIOR_CONFIG: StaticCell<BehaviorConfig> = StaticCell::new();
+    static KEY_CONFIG: StaticCell<PositionalConfig<ROW, COL>> = StaticCell::new();
+    static KEYMAP: StaticCell<KeyMap<'static>> = StaticCell::new();
     let mut behavior_config = BehaviorConfig::default();
     behavior_config.morse.enable_flow_tap = true;
-    let key_config = PositionalConfig::default();
-    let (keymap, mut storage) = initialize_keymap_and_storage(
-        &mut keymap_data,
+    let (keymap, storage) = initialize_keymap_and_storage(
+        KEYMAP_DATA.take(),
         flash,
         &storage_config,
-        &mut behavior_config,
-        &key_config,
+        BEHAVIOR_CONFIG.init(behavior_config),
+        KEY_CONFIG.init(PositionalConfig::default()),
     )
     .await;
+    let keymap: &'static KeyMap<'static> = KEYMAP.init(keymap);
+    static HOST_SERVICE: StaticCell<HostService<'static>> = StaticCell::new();
+    let host_service: &'static HostService<'static> = HOST_SERVICE.init(HostService::new(keymap, &rmk_config));
 
     let pin_a = Input::new_async(p.P1_06, Irqs, embassy_nrf::gpio::Pull::None);
     let pin_b = Input::new_async(p.P1_04, Irqs, embassy_nrf::gpio::Pull::None);
-    let mut encoder = RotaryEncoder::with_resolution(pin_a, pin_b, 4, true, 0);
+    let encoder = RotaryEncoder::with_resolution(pin_a, pin_b, 4, true, 0);
 
     // Initialize the matrix and keyboard
     let debouncer = DefaultDebouncer::new();
-    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, debouncer);
-    // let mut matrix = TestMatrix::<ROW, COL>::new();
-    let mut keyboard = Keyboard::new(&keymap);
-    let host_service = HostService::new(&keymap, &rmk_config);
+    let matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, debouncer);
+    let keyboard = Keyboard::new(keymap);
 
     // Initialize the encoder processor
-    let mut adc_device = NrfAdc::new(
+    let adc_device = NrfAdc::new(
         saadc,
         [AnalogEventType::Battery],
         [0],
         embassy_time::Duration::from_secs(12),
         None,
     );
-    let mut batt_proc = const { BatteryProcessor::new(2000, 2806) };
-    let mut charging = rmk::input_device::battery::ChargingStateReader::new(is_charging_pin, true);
+    let batt_proc = const { BatteryProcessor::new(2000, 2806) };
+    let charging = ChargingStateReader::new(is_charging_pin, true);
 
     // Initialize the controllers
-    let mut capslock_led = KeyboardIndicatorProcessor::new(
+    let capslock_led = KeyboardIndicatorProcessor::new(
         Output::new(
             p.P0_00,
             embassy_nrf::gpio::Level::Low,
@@ -240,31 +268,7 @@ async fn main(spawner: Spawner) {
         rmk::types::led_indicator::LedIndicatorType::CapsLock,
     );
 
-    // Peripheral battery monitor controller
-    // This controller subscribes to PeripheralBatteryEvent events
-    // and logs the battery level of each peripheral
-    use rmk::event::PeripheralBatteryEvent;
-    use rmk::macros::processor;
-
-    #[processor(subscribe = [PeripheralBatteryEvent, BatteryStatusEvent, LayerChangeEvent])]
-    struct PeripheralBatteryMonitor {}
-
-    impl PeripheralBatteryMonitor {
-        async fn on_peripheral_battery_event(&mut self, event: PeripheralBatteryEvent) {
-            info!("Peripheral {} battery status: {:?}", event.id, event);
-        }
-        async fn on_battery_status_event(&mut self, event: BatteryStatusEvent) {
-            info!("Central battery status: {:?}", event);
-        }
-        async fn on_layer_change_event(&mut self, event: LayerChangeEvent) {
-            info!("Layer changed to: {}", event.0);
-        }
-    }
-
-    let mut peripheral_battery_monitor = PeripheralBatteryMonitor {};
-
-    let mut usb_transport =
-        UsbTransport::new(driver, rmk_config.device_config.clone()).with_host_service(&host_service);
+    let usb_transport = UsbTransport::new(driver, rmk_config.device_config.clone()).with_host_service(host_service);
     // The other half: 4x7 at row offset 4 (keymap rows 4..8).
     let mut ble_transport = BleTransport::new(
         sdc,
@@ -277,26 +281,26 @@ async fn main(spawner: Spawner) {
             col_offset: 0,
         }],
     )
-    .with_host_service(&host_service);
-    let mut wpm_processor = WpmProcessor::new();
+    .with_host_service(host_service);
+    // Spawn every runner but the BLE transport into its own task
+    rmk::spawn_runners!(
+        spawner,
+        matrix: Matrix<Input<'static, Async>, Output<'static>, DefaultDebouncer<4, 7>, 4, 7, true>,
+        encoder: RotaryEncoder<Input<'static, Async>, Input<'static, Async>, ResolutionPhase>,
+        adc_device: NrfAdc<'static, 1, 1>,
+        storage: Storage<Flash<'static>>,
+        usb_transport: UsbTransport<'static, Driver<'static, HardwareVbusDetect>, HostService<'static>>,
+        wpm: WpmProcessor = WpmProcessor::new(),
+        batt_proc: BatteryProcessor,
+        charging: ChargingStateReader<Input<'static>>,
+        keyboard: Keyboard<'static>,
+        capslock_led: KeyboardIndicatorProcessor<Output<'static>>,
+        peripheral_battery_monitor: PeripheralBatteryMonitor = PeripheralBatteryMonitor {},
+        watchdog: WatchdogRunner<Nrf52Watchdog> = Nrf52Watchdog::default_runner(p.WDT),
+    );
 
-    let mut watchdog_runner = Nrf52Watchdog::default_runner(p.WDT);
-
-    // Start
-    run_all!(
-        matrix,
-        encoder,
-        adc_device,
-        storage,
-        usb_transport,
-        ble_transport,
-        wpm_processor,
-        batt_proc,
-        charging,
-        keyboard,
-        capslock_led,
-        peripheral_battery_monitor,
-        watchdog_runner
-    )
-    .await;
+    // The BLE transport, which also links to the peripheral, runs here instead of in its own task: its future is the
+    // largest, so it shares `main`'s RAM with the init code above, and it can borrow the controller's locals, whose
+    // types would be long to name.
+    ble_transport.run().await;
 }

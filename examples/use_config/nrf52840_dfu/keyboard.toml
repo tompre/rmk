@@ -39,6 +39,9 @@ _   Kp0 _
 [ble]
 enabled = true
 
+[rmk]
+use_tasks = true
+
 [dfu]
 led = "P0_15" # default P0_15, to not use set to "none"
 # Optional DFU lock — physical keys to press simultaneously to unlock DFU firmware download.
