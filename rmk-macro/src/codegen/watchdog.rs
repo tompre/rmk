@@ -20,6 +20,7 @@ pub(crate) fn expand_watchdog_init(hardware: &Hardware) -> (TokenStream2, Option
             );
         },
         ChipSeries::Nrf52 => quote! {
+            #[allow(unused_mut)]
             let mut watchdog_runner =
                 ::rmk::watchdog::Nrf52Watchdog::default_runner(p.WDT);
         },

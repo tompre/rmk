@@ -9,22 +9,30 @@ use syn::{ItemFn, ItemMod};
 
 use crate::codegen::override_helper::{Overwritten, find_overwritten};
 
+fn find_usb_override(item_mod: &ItemMod) -> Option<&ItemFn> {
+    item_mod.content.as_ref()?.1.iter().find_map(|item| {
+        if let syn::Item::Fn(item_fn) = item
+            && let Some(Ok(Overwritten::Usb)) = find_overwritten(item_fn)
+        {
+            return Some(item_fn);
+        }
+        None
+    })
+}
+
+pub(crate) fn has_usb_override(item_mod: &ItemMod) -> bool {
+    find_usb_override(item_mod).is_some()
+}
+
+/// Concrete nRF52 USB driver type matching `usb_config_default`.
+pub(crate) fn nrf52_usb_driver_type() -> TokenStream2 {
+    quote! { ::embassy_nrf::usb::Driver<'static, ::embassy_nrf::usb::vbus_detect::HardwareVbusDetect> }
+}
+
 pub(crate) fn expand_usb_init(hardware: &Hardware, item_mod: &ItemMod) -> TokenStream2 {
-    if let Some((_, items)) = &item_mod.content {
-        items
-            .iter()
-            .find_map(|item| {
-                if let syn::Item::Fn(item_fn) = &item
-                    && let Some(Ok(Overwritten::Usb)) = find_overwritten(item_fn)
-                {
-                    return Some(override_usb_init(item_fn));
-                }
-                None
-            })
-            .unwrap_or(usb_config_default(hardware))
-    } else {
-        usb_config_default(hardware)
-    }
+    find_usb_override(item_mod)
+        .map(override_usb_init)
+        .unwrap_or_else(|| usb_config_default(hardware))
 }
 
 /// Default implementation of usb initialization

@@ -51,33 +51,33 @@ pub(crate) fn get_input_pin_type(chip: &ChipModel, async_matrix: bool) -> proc_m
             if async_matrix {
                 quote! {::embassy_stm32::exti::ExtiInput<'static, ::embassy_stm32::mode::Async>}
             } else {
-                quote! {::embassy_stm32::gpio::Input}
+                quote! {::embassy_stm32::gpio::Input<'static>}
             }
         }
         ChipSeries::Nrf52 => {
             if async_matrix {
                 quote! { ::embassy_nrf::gpio::Input<'static, ::embassy_nrf::mode::Async> }
             } else {
-                quote! { ::embassy_nrf::gpio::Input }
+                quote! { ::embassy_nrf::gpio::Input<'static> }
             }
         }
         ChipSeries::Rp2040 => {
             if async_matrix {
                 quote! { ::embassy_rp::gpio::Input<'static, ::embassy_rp::mode::Async> }
             } else {
-                quote! { ::embassy_rp::gpio::Input }
+                quote! { ::embassy_rp::gpio::Input<'static> }
             }
         }
-        ChipSeries::Esp32 => quote! { ::esp_hal::gpio::Input },
+        ChipSeries::Esp32 => quote! { ::esp_hal::gpio::Input<'static> },
     }
 }
 
 pub(crate) fn get_output_pin_type(chip: &ChipModel) -> proc_macro2::TokenStream {
     match chip.series {
-        ChipSeries::Stm32 => quote! {::embassy_stm32::gpio::Output},
-        ChipSeries::Nrf52 => quote! {::embassy_nrf::gpio::Output},
-        ChipSeries::Rp2040 => quote! {::embassy_rp::gpio::Output},
-        ChipSeries::Esp32 => quote! { ::esp_hal::gpio::Output },
+        ChipSeries::Stm32 => quote! {::embassy_stm32::gpio::Output<'static>},
+        ChipSeries::Nrf52 => quote! {::embassy_nrf::gpio::Output<'static>},
+        ChipSeries::Rp2040 => quote! {::embassy_rp::gpio::Output<'static>},
+        ChipSeries::Esp32 => quote! { ::esp_hal::gpio::Output<'static> },
     }
 }
 

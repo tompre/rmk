@@ -3,8 +3,7 @@ use quote::{format_ident, quote};
 use rmk_config::SplitConnection;
 use rmk_config::resolved::Hardware;
 use rmk_config::resolved::hardware::{
-    BoardConfig, ChipModel, ChipSeries, InputDeviceConfig, MatrixType, SplitBoardConfig,
-    SplitConfig,
+    BoardConfig, ChipSeries, InputDeviceConfig, MatrixType, SplitBoardConfig, SplitConfig,
 };
 use syn::ItemMod;
 
@@ -14,11 +13,13 @@ use crate::codegen::chip::bind_interrupt::{
     expand_rp2040_dma_interrupt,
 };
 use crate::codegen::chip::chip_init::expand_chip_init;
-use crate::codegen::chip::comm::expand_usb_init;
+use crate::codegen::chip::comm::{expand_usb_init, has_usb_override, nrf52_usb_driver_type};
 use crate::codegen::chip::flash::{expand_dfu_interface, expand_flash_init};
 use crate::codegen::chip::gpio::expand_output_initialization;
 use crate::codegen::display::expand_display_config;
-use crate::codegen::entry::join_all_tasks;
+use crate::codegen::entry::{
+    join_all_tasks, matrix_runner_type, spawn_runner, storage_runner_type,
+};
 use crate::codegen::feature::{get_rmk_features, is_feature_enabled};
 use crate::codegen::import::expand_custom_imports;
 use crate::codegen::input_device::adc::expand_adc_device;
@@ -358,11 +359,13 @@ fn expand_split_peripheral(
     if usb_enabled {
         chip_init.extend(expand_device_config(identity, hardware));
     }
+    let spawn = hardware.use_tasks;
     if split_config.connection == SplitConnection::Ble {
         // Add storage when using BLE split
         let flash_init = expand_flash_init(hardware, dfu);
         chip_init.extend(quote! {
             #flash_init
+            #[allow(unused_mut)]
             let mut storage = ::rmk::storage::new_storage_without_keymap(storage_partition, storage_config).await;
         });
     } else if dfu_enabled {
@@ -425,6 +428,7 @@ fn expand_split_peripheral(
             matrix_config.extend(quote! {
                 #bootmagic
                 let debouncer = #debouncer_type::new();
+                #[allow(unused_mut)]
                 let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #num_row, #num_col, #col2row>::new(row_pins, col_pins, debouncer);
             });
         }
@@ -458,30 +462,37 @@ fn expand_split_peripheral(
         expand_peripheral_input_device_config(id, hardware);
 
     // Add processor support for peripherals
-    let (registered_processor_initializers, mut registered_processors) =
-        expand_registered_processor_init(hardware, &item_mod);
+    let mut registered_processors =
+        expand_registered_processor_init(hardware, &item_mod, hardware.use_tasks);
+    let registered_processor_initializers = registered_processors.initializers;
 
     let (display_init, display_interrupt, display_task) =
         expand_display_config(&chip.series, peripheral_config.display.as_ref());
-    registered_processors.extend(display_task);
+    registered_processors.joined.extend(display_task);
 
     let (watchdog_init, watchdog_task) = expand_watchdog_init(hardware);
 
-    let runnable_import =
-        if !registered_processors.is_empty() || watchdog_task.is_some() || dfu_task.is_some() {
-            quote! { use ::rmk::core_traits::Runnable; }
-        } else {
-            quote! {}
-        };
+    let runnable_import = if !registered_processors.joined.is_empty()
+        || (!spawn && watchdog_task.is_some())
+        || dfu_task.is_some()
+    {
+        quote! { use ::rmk::core_traits::Runnable; }
+    } else {
+        quote! {}
+    };
 
+    let usb_overridden = has_usb_override(&item_mod);
     let run_rmk_peripheral = expand_split_peripheral_entry(
         id,
-        chip,
+        hardware,
+        usb_overridden,
+        async_matrix,
         split_config,
         peripheral_config,
         devices,
         processors,
-        registered_processors,
+        registered_processors.spawned,
+        registered_processors.joined,
         watchdog_task,
         usb_task_future,
         dfu_task,
@@ -505,27 +516,54 @@ fn expand_split_peripheral(
 #[allow(clippy::too_many_arguments)]
 fn expand_split_peripheral_entry(
     id: usize,
-    chip: &ChipModel,
+    hardware: &Hardware,
+    usb_overridden: bool,
+    async_matrix: bool,
     split_config: &SplitConfig,
     peripheral_config: &SplitBoardConfig,
     devices: Vec<TokenStream2>,
     processors: Vec<TokenStream2>,
+    registered_processor_spawns: Vec<TokenStream2>,
     registered_processors: Vec<TokenStream2>,
     watchdog_task: Option<TokenStream2>,
     usb_task_future: Option<TokenStream2>,
     dfu_task: Option<TokenStream2>,
 ) -> TokenStream2 {
-    // Add matrix to devices, and run all devices
-    let mut devs = devices.clone();
-    devs.push(quote! {matrix});
-    if split_config.connection == SplitConnection::Ble {
-        devs.push(quote! {storage});
+    let spawn = hardware.use_tasks;
+    let chip = &hardware.chip;
+    // When `[rmk].use_tasks = true`, each runner that has a nameable `'static` type runs in its
+    // own task, so a wake polls only the runner it's for instead of every runner in `main`'s join.
+    let mut spawned = Vec::new();
+    let mut devs = devices;
+    let (rows, cols) = (peripheral_config.rows, peripheral_config.cols);
+    let matrix_type = matrix_runner_type(
+        spawn,
+        chip,
+        &peripheral_config.matrix,
+        async_matrix,
+        quote! { #rows },
+        quote! { #cols },
+        quote! { 0 },
+        quote! { 0 },
+    );
+    match matrix_type {
+        Some(ty) => spawned.push(spawn_runner(
+            &format_ident!("matrix"),
+            ty,
+            quote! { matrix },
+        )),
+        None => devs.push(quote! { matrix }),
     }
-    let device_task = quote! {
-        ::rmk::run_all! (
-            #(#devs),*
-        )
-    };
+    if split_config.connection == SplitConnection::Ble {
+        match storage_runner_type(hardware) {
+            Some(ty) => spawned.push(spawn_runner(
+                &format_ident!("storage"),
+                ty,
+                quote! { storage },
+            )),
+            None => devs.push(quote! { storage }),
+        }
+    }
 
     // Create processor task if there are processors
     let processor_task = if !processors.is_empty() {
@@ -538,21 +576,23 @@ fn expand_split_peripheral_entry(
         quote! {}
     };
 
-    let mut tasks = vec![device_task];
+    let mut tasks = Vec::new();
+    if !devs.is_empty() {
+        tasks.push(quote! { ::rmk::run_all!(#(#devs),*) });
+    }
     let serial_init = match split_config.connection {
         SplitConnection::Ble => {
-            let peripheral_run = quote! {
+            if !processors.is_empty() {
+                tasks.push(processor_task);
+            }
+            // Keep the split BLE link in `main` so it overlaps init RAM and avoids naming BLE types.
+            tasks.push(quote! {
                 ::rmk::split::peripheral::run_rmk_split_peripheral(
                     #id,
                     ble_controller,
                     ble_addr,
                 )
-            };
-            // Build task list: device, processor (if any), peripheral, registered_processors, dfu
-            if !processors.is_empty() {
-                tasks.push(processor_task);
-            }
-            tasks.push(peripheral_run);
+            });
             quote! {}
         }
         SplitConnection::Serial => {
@@ -586,12 +626,36 @@ fn expand_split_peripheral_entry(
             serial_init
         }
     };
+    spawned.extend(registered_processor_spawns);
     tasks.extend(registered_processors);
     if let Some(t) = &watchdog_task {
-        tasks.push(t.clone());
+        if spawn {
+            spawned.push(spawn_runner(
+                &format_ident!("watchdog"),
+                quote! { ::rmk::watchdog::WatchdogRunner<::rmk::watchdog::Nrf52Watchdog> },
+                quote! { watchdog_runner },
+            ));
+        } else {
+            tasks.push(t.clone());
+        }
     }
     if let Some(t) = &usb_task_future {
-        tasks.push(t.clone());
+        if spawn && !usb_overridden {
+            // Peripheral USB is a free async function rather than a `Runnable` struct.
+            let driver_ty = nrf52_usb_driver_type();
+            spawned.push(quote! {
+                #[::embassy_executor::task]
+                async fn rmk_usb_task(
+                    driver: #driver_ty,
+                    config: ::rmk::config::DeviceConfig<'static>,
+                ) {
+                    ::rmk::usb::run_peripheral_usb(driver, config).await;
+                }
+                spawner.spawn(rmk_usb_task(driver, keyboard_device_config).unwrap());
+            });
+        } else {
+            tasks.push(t.clone());
+        }
     }
     if let Some(t) = &dfu_task {
         tasks.push(t.clone());
@@ -600,6 +664,7 @@ fn expand_split_peripheral_entry(
     let run_rmk_peripheral = join_all_tasks(tasks);
     quote! {
         #serial_init
+        #(#spawned)*
         #run_rmk_peripheral
     }
 }
@@ -863,5 +928,96 @@ charge_led = {{ pin = "PIN_21", low_active = false }}
             generated.contains("run_all ! (battery_processor , charge_led_processor)"),
             "battery processors were created but never run"
         );
+    }
+
+    #[test]
+    fn nrf52_peripheral_use_tasks_spawns_runners_and_respects_usb_override() {
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/use_config/nrf52840_ble_split/keyboard.toml");
+        let config = rmk_config::KeyboardTomlConfig::new_from_toml_path(&example);
+        let mut hardware = config.hardware().unwrap();
+        hardware.use_tasks = true;
+        let BoardConfig::Split(split) = &hardware.board else {
+            panic!("expected split board");
+        };
+        let peripheral = &split.peripheral[0];
+
+        let spawned_entry = expand_split_peripheral_entry(
+            0,
+            &hardware,
+            false,
+            true,
+            split,
+            peripheral,
+            Vec::new(),
+            Vec::new(),
+            vec![quote! { ::rmk::spawn_runners!(spawner, custom: Custom = custom); }],
+            Vec::new(),
+            Some(quote! { watchdog_runner.run() }),
+            Some(quote! { ::rmk::usb::run_peripheral_usb(driver, keyboard_device_config) }),
+            None,
+        )
+        .to_string();
+        for expected in [
+            "spawn_runners ! (spawner , matrix :",
+            "spawn_runners ! (spawner , storage :",
+            "spawn_runners ! (spawner , custom :",
+            "spawn_runners ! (spawner , watchdog :",
+            "async fn rmk_usb_task",
+            "run_rmk_split_peripheral",
+        ] {
+            assert!(
+                spawned_entry.contains(expected),
+                "missing `{expected}` in:\n{spawned_entry}"
+            );
+        }
+
+        // Overriding USB keeps `run_peripheral_usb` in `main`'s join instead of hardcoding `HardwareVbusDetect`.
+        let usb_overridden = expand_split_peripheral_entry(
+            0,
+            &hardware,
+            true,
+            true,
+            split,
+            peripheral,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(quote! { ::rmk::usb::run_peripheral_usb(driver, keyboard_device_config) }),
+            None,
+        )
+        .to_string();
+        assert!(!usb_overridden.contains("rmk_usb_task"), "{usb_overridden}");
+        assert!(
+            usb_overridden.contains("run_peripheral_usb"),
+            "{usb_overridden}"
+        );
+
+        // With `use_tasks = false`, nothing spawns.
+        let mut disabled_hardware = config.hardware().unwrap();
+        disabled_hardware.use_tasks = false;
+        let BoardConfig::Split(disabled_split) = &disabled_hardware.board else {
+            panic!("expected split board");
+        };
+        let joined_entry = expand_split_peripheral_entry(
+            0,
+            &disabled_hardware,
+            false,
+            true,
+            disabled_split,
+            &disabled_split.peripheral[0],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(quote! { watchdog_runner.run() }),
+            Some(quote! { ::rmk::usb::run_peripheral_usb(driver, keyboard_device_config) }),
+            None,
+        )
+        .to_string();
+        assert!(!joined_entry.contains("spawn_runners !"), "{joined_entry}");
+        assert!(!joined_entry.contains("rmk_usb_task"), "{joined_entry}");
     }
 }

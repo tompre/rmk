@@ -280,8 +280,12 @@ fn expand_main(
     let split_central_config = expand_split_central_config(hardware);
     let (input_device_config, devices, processors) = expand_input_device_config(hardware);
     let matrix_and_keyboard = expand_matrix_and_keyboard_init(hardware);
-    let (registered_processor_initializers, mut registered_processors) =
-        expand_registered_processor_init(hardware, &item_mod);
+    let mut registered_processors = expand_registered_processor_init(
+        hardware,
+        &item_mod,
+        hardware.use_tasks && !crate::codegen::entry::has_entry_override(&item_mod),
+    );
+    let registered_processor_initializers = registered_processors.initializers;
 
     // Declare dfu_lock (if enabled) so it can be pushed as a Runnable task.
     // Check the feature at macro-expansion time so we never emit `#[cfg]`
@@ -289,7 +293,7 @@ fn expand_main(
     let dfu_lock_enabled = is_feature_enabled(rmk_features, "dfu_lock");
     let dfu_lock_init = if let Some(ref dfu) = hardware.dfu {
         if dfu_lock_enabled && !dfu.unlock_keys.is_empty() {
-            registered_processors.push(quote! { dfu_lock.run() });
+            registered_processors.joined.push(quote! { dfu_lock.run() });
             quote! {
                 let mut dfu_lock = ::rmk::dfu::DfuLock::new(&DFU_UNLOCK_KEYS, &keymap);
             }
@@ -307,7 +311,7 @@ fn expand_main(
         quote! {}
     };
 
-    registered_processors.extend(display_task);
+    registered_processors.joined.extend(display_task);
 
     let (layout_blob_static, rynk_config_fields) = if host.rynk_enabled {
         let blob_lit = proc_macro2::Literal::byte_string(&layout.blob);
@@ -323,8 +327,17 @@ fn expand_main(
     };
 
     let host_service_init = if host.rynk_enabled || host.vial_enabled {
-        quote! {
-            let host_service = ::rmk::host::HostService::new(&keymap, &rmk_config);
+        if hardware.use_tasks {
+            quote! {
+                // Static, because it borrows the static keymap for the transports.
+                static HOST_SERVICE: ::rmk::static_cell::StaticCell<::rmk::host::HostService<'static>> = ::rmk::static_cell::StaticCell::new();
+                let host_service: &'static ::rmk::host::HostService<'static> =
+                    HOST_SERVICE.init(::rmk::host::HostService::new(keymap, &rmk_config));
+            }
+        } else {
+            quote! {
+                let host_service = ::rmk::host::HostService::new(&keymap, &rmk_config);
+            }
         }
     } else {
         quote! {}
@@ -339,7 +352,8 @@ fn expand_main(
         &item_mod,
         devices,
         processors,
-        registered_processors,
+        registered_processors.spawned,
+        registered_processors.joined,
         watchdog_task,
     );
 
@@ -500,40 +514,65 @@ pub(crate) fn expand_keymap_and_storage(hardware: &Hardware, keymap: &Keymap) ->
 
     let total_num_encoders = keymap.num_encoder;
 
-    let keymap_data_init = if total_num_encoders == 0 {
-        quote! {
-            let mut keymap_data = ::rmk::KeymapData::new(get_default_keymap());
-        }
+    let keymap_data = if total_num_encoders == 0 {
+        quote! { ::rmk::KeymapData::new(get_default_keymap()) }
     } else {
-        quote! {
-            let mut keymap_data = ::rmk::KeymapData::new_with_encoder(
-                get_default_keymap(),
-                get_default_encoder_map(),
-            );
-        }
+        quote! { ::rmk::KeymapData::new_with_encoder(get_default_keymap(), get_default_encoder_map()) }
     };
 
-    if hardware.storage.is_some() {
+    if hardware.use_tasks {
+        let initialize_keymap = if hardware.storage.is_some() {
+            quote! {
+                #[allow(unused_mut)]
+                let (keymap, mut storage) = ::rmk::initialize_keymap_and_storage(
+                    keymap_data,
+                    storage_partition,
+                    &rmk_config.storage_config,
+                    behavior_config,
+                    per_key_config,
+                ).await;
+            }
+        } else {
+            quote! {
+                let keymap = ::rmk::initialize_keymap(keymap_data, behavior_config, per_key_config).await;
+            }
+        };
+
         quote! {
             #initialize_positional_config
-            #keymap_data_init
-            let (keymap, mut storage) = ::rmk::initialize_keymap_and_storage(
-                &mut keymap_data,
-                storage_partition,
-                &rmk_config.storage_config,
-                &mut behavior_config,
-                &per_key_config,
-            ).await;
+            // Static, so the keymap and the runners that borrow it can move into their own tasks.
+            static KEYMAP_DATA: ::rmk::static_cell::ConstStaticCell<::rmk::KeymapData<ROW, COL, NUM_LAYER, NUM_ENCODER>> =
+                ::rmk::static_cell::ConstStaticCell::new(#keymap_data);
+            static BEHAVIOR_CONFIG: ::rmk::static_cell::StaticCell<::rmk::config::BehaviorConfig> = ::rmk::static_cell::StaticCell::new();
+            static PER_KEY_CONFIG: ::rmk::static_cell::StaticCell<::rmk::config::PositionalConfig<ROW, COL>> = ::rmk::static_cell::StaticCell::new();
+            static KEYMAP: ::rmk::static_cell::StaticCell<::rmk::keymap::KeyMap<'static>> = ::rmk::static_cell::StaticCell::new();
+            let keymap_data = KEYMAP_DATA.take();
+            let behavior_config = BEHAVIOR_CONFIG.init(behavior_config);
+            let per_key_config = PER_KEY_CONFIG.init(per_key_config);
+            #initialize_keymap
+            let keymap: &'static ::rmk::keymap::KeyMap<'static> = KEYMAP.init(keymap);
         }
     } else {
+        let initialize_keymap = if hardware.storage.is_some() {
+            quote! {
+                let (keymap, mut storage) = ::rmk::initialize_keymap_and_storage(
+                    &mut keymap_data,
+                    storage_partition,
+                    &rmk_config.storage_config,
+                    &mut behavior_config,
+                    &per_key_config,
+                ).await;
+            }
+        } else {
+            quote! {
+                let keymap = ::rmk::initialize_keymap(&mut keymap_data, &mut behavior_config, &per_key_config).await;
+            }
+        };
+
         quote! {
             #initialize_positional_config
-            #keymap_data_init
-            let keymap = ::rmk::initialize_keymap(
-                &mut keymap_data,
-                &mut behavior_config,
-                &per_key_config,
-            ).await;
+            let mut keymap_data = #keymap_data;
+            #initialize_keymap
         }
     }
 }
@@ -552,6 +591,7 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                     quote! {
                         #bootmagic
                         let debouncer = #debouncer_type::new();
+                        #[allow(unused_mut)]
                         let mut matrix = ::rmk::matrix::Matrix::<_, _, _, ROW, COL, #col2row>::new(row_pins, col_pins, debouncer);
                     }
                 }
@@ -579,6 +619,7 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
                     quote! {
                         #bootmagic
                         let debouncer = #debouncer_type::new();
+                        #[allow(unused_mut)]
                         let mut matrix = ::rmk::matrix::Matrix::<_, _, _, #central_row, #central_col, #col2row, #central_row_offset, #central_col_offset>::new(row_pins, col_pins, debouncer);
                     }
                 }
@@ -594,8 +635,14 @@ pub(crate) fn expand_matrix_and_keyboard_init(hardware: &Hardware) -> TokenStrea
             }
         }
     };
+    let keyboard_keymap = if hardware.use_tasks {
+        quote! { keymap }
+    } else {
+        quote! { &keymap }
+    };
     quote! {
-        let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
+        #[allow(unused_mut)]
+        let mut keyboard = ::rmk::keyboard::Keyboard::new(#keyboard_keymap);
         #matrix
     }
 }
@@ -764,6 +811,43 @@ mod tests {
         assert_eq!(
             err,
             "The \"dfu_lock\" Cargo feature requires a non-empty `[dfu].unlock_keys` list."
+        );
+    }
+
+    #[test]
+    fn keymap_statics_only_emitted_when_use_tasks_is_enabled() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/use_config/nrf52840_ble/keyboard.toml");
+        let config = rmk_config::KeyboardTomlConfig::new_from_toml_path(&path);
+        let keymap = config.keymap().unwrap();
+        let mut hardware = config.hardware().unwrap();
+
+        hardware.use_tasks = true;
+        let with_tasks = super::expand_keymap_and_storage(&hardware, &keymap).to_string();
+        assert!(with_tasks.contains("ConstStaticCell"), "{with_tasks}");
+        assert!(with_tasks.contains("static KEYMAP :"), "{with_tasks}");
+        // Keep `mut` bindings (with `allow(unused_mut)`) so `#[Override(entry)]` can borrow mutably.
+        assert!(with_tasks.contains("mut storage"), "{with_tasks}");
+        let matrix_and_kb = super::expand_matrix_and_keyboard_init(&hardware).to_string();
+        assert!(
+            matrix_and_kb.contains("let mut keyboard ="),
+            "{matrix_and_kb}"
+        );
+        assert!(
+            matrix_and_kb.contains("let mut matrix ="),
+            "{matrix_and_kb}"
+        );
+
+        hardware.use_tasks = false;
+        let without_tasks = super::expand_keymap_and_storage(&hardware, &keymap).to_string();
+        assert!(!without_tasks.contains("StaticCell"), "{without_tasks}");
+        assert!(
+            without_tasks.contains("let mut keymap_data ="),
+            "{without_tasks}"
+        );
+        assert!(
+            !without_tasks.contains("let keymap = & keymap ;"),
+            "{without_tasks}"
         );
     }
 }
