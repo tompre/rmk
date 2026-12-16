@@ -343,6 +343,8 @@ pub(crate) struct RmkConstantsConfig {
     /// Length of one dongle pairing window in seconds: repeated while no
     /// keyboard is bonded, opened once at power-on otherwise (dongle firmware only)
     pub dongle_pairing_window_secs: u32,
+    /// Spawn each runner in its own embassy task instead of joining them in `main` (nRF52 only).
+    pub use_tasks: bool,
 }
 
 fn check_max_combos<'de, D>(deserializer: D) -> Result<usize, D::Error>
@@ -463,6 +465,7 @@ impl Default for RmkConstantsConfig {
             key_group_pool_size: None,
             rynk_buffer_size: 488,
             dongle_pairing_window_secs: 30,
+            use_tasks: false,
         }
     }
 }

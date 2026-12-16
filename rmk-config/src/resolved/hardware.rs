@@ -54,6 +54,7 @@ pub struct Hardware {
     pub dependency: DependencyConfig,
     pub battery: BatteryConfig,
     pub peripheral_batteries: Vec<BatteryConfig>,
+    pub use_tasks: bool,
 }
 
 /// Battery inputs and indicator resolved for a single board.
@@ -146,6 +147,13 @@ impl crate::KeyboardTomlConfig {
                 .collect::<Result<Vec<_>, _>>()?,
             _ => Vec::new(),
         };
+        let use_tasks = self.rmk.use_tasks;
+        if use_tasks && chip.series != ChipSeries::Nrf52 {
+            return Err(format!(
+                "[rmk].use_tasks = true is currently only supported on nRF52 chips (got {})",
+                chip.chip
+            ));
+        }
         Ok(Hardware {
             chip,
             chip_config,
@@ -159,6 +167,7 @@ impl crate::KeyboardTomlConfig {
             dependency: self.dependency,
             battery,
             peripheral_batteries,
+            use_tasks,
         })
     }
 
@@ -326,6 +335,60 @@ col_pins = ["PIN_10"]
             let config = config_from_toml(&external_flash_toml(Some(size)));
             let err = config.hardware().err().expect("expected validation error");
             assert!(err.contains("between 1 and"), "unexpected error for {size}: {err}");
+        }
+    }
+
+    fn minimal_board_toml(chip: &str, pin_a: &str, pin_b: &str, rmk_section: &str) -> String {
+        format!(
+            r#"
+[keyboard]
+name = "test"
+vendor_id = 0x4c4b
+product_id = 0x4643
+chip = "{chip}"
+usb_enable = true
+
+[layout]
+rows = 1
+cols = 1
+
+[matrix]
+row_pins = ["{pin_a}"]
+col_pins = ["{pin_b}"]
+{rmk_section}
+"#
+        )
+    }
+
+    #[test]
+    fn use_tasks_defaults_to_false() {
+        for (chip, a, b) in [("nrf52840", "P0_02", "P0_03"), ("rp2040", "PIN_9", "PIN_10")] {
+            let config = config_from_toml(&minimal_board_toml(chip, a, b, ""));
+            assert!(!config.hardware().unwrap().use_tasks, "{chip}");
+        }
+    }
+
+    #[test]
+    fn use_tasks_allowed_on_nrf52_and_rejected_on_other_chips() {
+        let nrf = config_from_toml(&minimal_board_toml(
+            "nrf52840",
+            "P0_02",
+            "P0_03",
+            "[rmk]\nuse_tasks = true\n",
+        ));
+        assert!(nrf.hardware().unwrap().use_tasks);
+
+        for (chip, a, b) in [
+            ("rp2040", "PIN_9", "PIN_10"),
+            ("stm32f401cc", "PA0", "PA1"),
+            ("esp32s3", "GPIO0", "GPIO1"),
+        ] {
+            let config = config_from_toml(&minimal_board_toml(chip, a, b, "[rmk]\nuse_tasks = true\n"));
+            let err = config.hardware().err().expect("expected error for unsupported chip");
+            assert!(
+                err.contains("[rmk].use_tasks = true is currently only supported on nRF52"),
+                "{chip}: {err}"
+            );
         }
     }
 }
